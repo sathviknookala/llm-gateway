@@ -1,0 +1,24 @@
+# The provider's limit is halved mid-run while the gateway's configured
+# budget stays at 90 % of the old one: AIMD has to find the new limit.
+seed: 44
+duration_s: 60
+drain_timeout_s: 300
+gateway:
+  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}
+  interactive_reserve: 0.2
+  workers: 2
+  worker_concurrency: 8
+workload:
+  job_types:
+    generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
+  teams:
+    - {name: A, weight: 1, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 60}], mix: {generate: 1}}
+    - {name: B, weight: 2, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 60}], mix: {generate: 1}}
+provider:
+  default_type: generate
+  job_types:
+    generate: {output_tokens: {dist: lognormal, median: 350, sigma: 0.4}}
+  latency: {ttft_ms: {dist: lognormal, median: 400, sigma: 0.3}, tokens_per_s: 60, jitter: 0.2}
+  limits: {tpm: 60000, rpm: 1000}
+events:
+  - {at_s: 30, set: {limits.tpm: 30000}}

@@ -1,0 +1,41 @@
+# Scheduling experiment overlay, driven by bench/scenarios.py:
+#   docker compose -p llmgw-sched -f docker-compose.yml -f bench/docker-compose.sched.yml \
+#     up -d --build postgres redis flyway mock-provider gateway worker sweeper
+# Its own project name, so its volumes are separate from the dev stack's and a
+# run can start from an empty database. Ports move off the dev stack's, on
+# 127.0.0.1 only; Prometheus and Grafana aren't started.
+
+x-sched-env: &sched-env
+  LLMGW_SCHED_POLICY: ${LLMGW_SCHED_POLICY:-wfq}
+  LLMGW_PROVIDER_LIMITS: ${LLMGW_PROVIDER_LIMITS:-}
+  LLMGW_INTERACTIVE_RESERVE: ${LLMGW_INTERACTIVE_RESERVE:-0.2}
+  LLMGW_TEAM_TPM: ${LLMGW_TEAM_TPM:-}
+  LLMGW_WORKER_CONCURRENCY: ${LLMGW_WORKER_CONCURRENCY:-8}
+  # Short idle poll, so queue waits measure the scheduler rather than the poll.
+  LLMGW_WORKER_POLL_S: "0.1"
+  LLMGW_JOB_RETRY_CAP_S: "10"
+
+services:
+  postgres:
+    ports: !override ["127.0.0.1:15432:5432"]
+
+  redis:
+    ports: !reset []
+
+  mock-provider:
+    environment:
+      LLMGW_MOCK_SCENARIO: /scenarios/${LLMGW_BENCH_SCENARIO:-burst.yaml}
+    volumes:
+      - ./bench/scenarios:/scenarios:ro
+    ports:
+      - "127.0.0.1:18100:8100"
+
+  gateway:
+    environment: *sched-env
+    ports: !override ["127.0.0.1:18000:8000"]
+
+  worker:
+    environment: *sched-env
+
+  sweeper:
+    environment: *sched-env

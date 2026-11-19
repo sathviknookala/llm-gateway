@@ -1,0 +1,28 @@
+# Interactive traffic spikes during a batch backlog. The interactive reserve
+# keeps burst room on the model budget for synchronous calls; run with
+# --reserve 0 to compare.
+seed: 45
+duration_s: 60
+drain_timeout_s: 300
+gateway:
+  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}
+  interactive_reserve: 0.2
+  workers: 2
+  worker_concurrency: 8
+workload:
+  job_types:
+    classify: {prompt_tokens: {dist: normal, mean: 60, sd: 10}, max_tokens: 20}
+    generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
+  teams:
+    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 150, at_s: 0}], mix: {generate: 1}}
+    - {name: B, weight: 1, arrivals: [{type: burst, jobs: 150, at_s: 0}], mix: {generate: 1}}
+    - {name: C, weight: 1, arrivals: [], mix: {}}
+  interactive:
+    - {team: C, rate_per_s: 2, start_s: 20, end_s: 50, type: classify}
+provider:
+  default_type: generate
+  job_types:
+    classify: {output_tokens: {dist: lognormal, median: 5, sigma: 0.5}}
+    generate: {output_tokens: {dist: lognormal, median: 350, sigma: 0.4}}
+  latency: {ttft_ms: {dist: lognormal, median: 400, sigma: 0.3}, tokens_per_s: 60, jitter: 0.2}
+  limits: {tpm: 60000, rpm: 1000}

@@ -1,0 +1,25 @@
+# One team bursts hundreds of small jobs while another sends steady medium jobs.
+# Under fifo B's jobs wait behind A's whole burst; under rr / wfq they don't.
+seed: 42
+duration_s: 90
+drain_timeout_s: 300
+gateway:
+  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}  # 90 % of the provider's
+  interactive_reserve: 0.2
+  workers: 2
+  worker_concurrency: 8
+workload:
+  job_types:
+    classify: {prompt_tokens: {dist: normal, mean: 60, sd: 10}, max_tokens: 20}
+    generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
+  teams:
+    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 800, at_s: 0}], mix: {classify: 1}}
+    - {name: B, weight: 1, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 90}], mix: {generate: 1}}
+provider:
+  default_type: generate
+  job_types:
+    classify: {output_tokens: {dist: lognormal, median: 5, sigma: 0.5}}
+    generate: {output_tokens: {dist: lognormal, median: 350, sigma: 0.4}}
+  latency: {ttft_ms: {dist: lognormal, median: 400, sigma: 0.3}, tokens_per_s: 60, jitter: 0.2}
+  limits: {tpm: 60000, rpm: 1000}
+  faults: {error_rate: 0.01, drop_stream_rate: 0.005, missing_usage_rate: 0.002}
