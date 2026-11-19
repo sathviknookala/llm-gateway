@@ -17,13 +17,17 @@ import sys
 from collections.abc import Coroutine
 from typing import Any
 
-MODES = ("gateway", "mock-provider", "create-key", "seed", "check-ledger", "worker", "sweeper", "reconciler")
+MODES = (
+    "gateway", "mock-provider", "create-key", "seed", "set-weight", "check-ledger", "worker", "sweeper", "reconciler",
+)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llmgw")
     parser.add_argument("mode", choices=MODES)
-    parser.add_argument("--team-id", type=int, help="create-key: the team that owns the key")
+    parser.add_argument("--team-id", type=int, help="create-key, set-weight: the team")
+    parser.add_argument("--weight", type=int, help="set-weight: the team's scheduling weight (> 0)")
+    parser.add_argument("--weights", help="seed: comma-separated weight per team, e.g. 1,1,3 (default all 1)")
     parser.add_argument("--org", default="seed", help="seed: the org's name")
     parser.add_argument("--teams", type=int, default=1, help="seed: how many teams to create")
     parser.add_argument("--fund", type=int, default=100_000_000, help="seed: org funding, micro-credits")
@@ -81,7 +85,23 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("seed needs --teams >= 1 and positive --fund and --grant")
         if args.fund < args.teams * args.grant:
             parser.error(f"--fund {args.fund} can't cover {args.teams} grants of {args.grant}")
-        print(json.dumps(asyncio.run(_seed(args.org, args.teams, args.fund, args.grant))))
+        weights = [1] * args.teams
+        if args.weights:
+            try:
+                weights = [int(w) for w in args.weights.split(",")]
+            except ValueError:
+                parser.error("--weights must be comma-separated integers")
+            if len(weights) != args.teams or min(weights) < 1:
+                parser.error(f"--weights needs {args.teams} positive integers, one per team")
+        print(json.dumps(asyncio.run(_seed(args.org, args.teams, args.fund, args.grant, weights))))
+        return 0
+
+    if args.mode == "set-weight":
+        if args.team_id is None or args.weight is None or args.weight < 1:
+            parser.error("set-weight needs --team-id and --weight >= 1")
+        if not asyncio.run(_set_weight(args.team_id, args.weight)):
+            print(f"llmgw: no team {args.team_id}", file=sys.stderr)
+            return 1
         return 0
 
     if args.mode == "check-ledger":
@@ -130,7 +150,7 @@ async def _until_signal(coro: Coroutine[Any, Any, None]) -> None:
         main.result()
 
 
-async def _seed(org_name: str, teams: int, fund: int, grant: int) -> dict[str, Any]:
+async def _seed(org_name: str, teams: int, fund: int, grant: int, weights: list[int]) -> dict[str, Any]:
     """One transaction: an org funded with `fund`, `teams` teams granted `grant` each, a key each."""
     import asyncpg
 
@@ -144,13 +164,25 @@ async def _seed(org_name: str, teams: int, fund: int, grant: int) -> dict[str, A
             await postings.fund_org(conn, org_id=org.org_id, amount=fund, idempotency_key=f"seed:{org.org_id}:fund")
             out = []
             for i in range(1, teams + 1):
-                team = await accounts.create_team(conn, org.org_id, f"team-{i}")
+                team = await accounts.create_team(conn, org.org_id, f"team-{i}", weight=weights[i - 1])
                 await postings.grant(
                     conn, team_id=team.team_id, amount=grant, idempotency_key=f"seed:{team.team_id}:grant"
                 )
                 key = await auth.create_api_key(conn, team.team_id)
-                out.append({"team_id": team.team_id, "name": f"team-{i}", "key": key})
+                out.append({"team_id": team.team_id, "name": f"team-{i}", "key": key, "weight": weights[i - 1]})
         return {"org_id": org.org_id, "teams": out}
+    finally:
+        await conn.close()
+
+
+async def _set_weight(team_id: int, weight: int) -> bool:
+    import asyncpg
+
+    from llmgw import config
+
+    conn = await asyncpg.connect(config.load().database_url)
+    try:
+        return await conn.fetchval("UPDATE teams SET weight = $2 WHERE id = $1 RETURNING true", team_id, weight) is True
     finally:
         await conn.close()
 
