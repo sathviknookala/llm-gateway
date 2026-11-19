@@ -136,6 +136,21 @@ async def test_request_bigger_than_a_bucket_is_400(conn, limited, mock):
     assert mock.state.requests == []
 
 
+async def test_a_job_that_only_fits_the_interactive_reserve_is_refused_at_enqueue(conn, limited, mock):
+    """Model TPM 500, reserve 0.2: batch admits at most 400. A 450-token job is
+    refused at submit (it would fail at the worker); the same call streamed is admitted."""
+    limits = dict(provider={"mock-small": ModelLimit(tpm=500)}, interactive_reserve=0.2)
+    async with limited(**limits) as env:
+        job = {k: v for k, v in body(max_tokens=BIG + 50).items() if k != "stream"}
+        r = await env.client.post("/v1/jobs", json=job)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "request_exceeds_rate_limit"
+        assert await conn.fetchval("SELECT count(*) FROM jobs") == 0
+        status, _, _ = await chat(env.client, body(max_tokens=BIG + 50, tokens=2))
+        assert status == 200
+        await wait_closed(conn)
+    await assert_consistent(conn)
+
+
 async def test_redis_down_fails_open(conn, limited):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

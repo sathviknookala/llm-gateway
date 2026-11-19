@@ -16,7 +16,7 @@ from llmgw.ledger.checks import check_ledger
 from llmgw.ledger.models import HoldState
 from llmgw.mock_provider import count_prompt_tokens
 from llmgw.pricing import DEFAULT_PRICES, cost, estimate_output_tokens
-from llmgw.ratelimit import RateLimiter, RateLimits
+from llmgw.ratelimit import ModelLimit, RateLimiter, RateLimits
 
 from .conftest import GRANT, body, enqueue, expire_lease, make_due, worker_env
 
@@ -252,6 +252,21 @@ async def test_rate_limited_job_is_requeued_with_its_attempt_back(conn, team, da
     wait = await conn.fetchval("SELECT extract(epoch FROM run_after - now()) FROM jobs WHERE id = $1", j.id)
     assert wait > 5  # 20 tokens short at 100 per minute
     assert await attempts(conn, j.id) == [] and mock.state.requests == []
+    assert await check_ledger(conn) == []
+
+
+async def test_worker_leaves_the_interactive_reserve_alone(conn, team, database_url, pool, mock, redis_client):
+    limits = RateLimits(provider={"mock-small": ModelLimit(tpm=1000)}, interactive_reserve=0.2)
+    limiter = RateLimiter(redis_client, limits, timeout_s=1)
+    reserved = PROMPT_EST + 50
+    # Leave 250 in the model bucket: interactive could take 60, batch may not go below 200.
+    assert (await limiter.acquire(team.team_id, "mock-small", 750)).allowed
+    j = await submit(conn, team)
+    async with worker_env(database_url, pool, mock.url, limiter=limiter) as w:
+        assert await w.run_one() == Outcome.RATE_LIMITED
+    after = await job(conn, j.id)
+    assert after.last_error == "provider_budget_exhausted" and mock.state.requests == []
+    assert (await limiter.acquire(team.team_id, "mock-small", reserved)).allowed  # interactive still fits
     assert await check_ledger(conn) == []
 
 

@@ -158,3 +158,54 @@ async def test_fails_open_when_redis_is_unreachable():
         assert await rl.ping() is False
     finally:
         await rl.aclose()
+
+
+# --- interactive reserve (batch acquires leave burst room on model buckets) ---
+
+def reserved(client, tpm=1000, reserve=0.2, **kw) -> RateLimiter:
+    limits = RateLimits(provider={MODEL: ModelLimit(tpm=tpm)}, interactive_reserve=reserve, **kw)
+    return RateLimiter(client, limits, timeout_s=1)
+
+
+async def test_batch_cannot_take_the_interactive_reserve(redis_client):
+    rl = reserved(redis_client)
+    d = await rl.acquire(TEAM, MODEL, 900, batch=True, now_ms=0)
+    assert not d.allowed and d.blocked == ("model",)
+    assert d.wait_ms == 6000  # 100 short of level 1000 - floor 200, at 1/60 per ms
+    assert (await rl.acquire(TEAM, MODEL, 900, now_ms=0)).allowed  # interactive may
+
+
+async def test_interactive_uses_what_batch_left(redis_client):
+    rl = reserved(redis_client)
+    assert (await rl.acquire(TEAM, MODEL, 800, batch=True, now_ms=0)).allowed
+    assert not (await rl.acquire(TEAM, MODEL, 1, batch=True, now_ms=0)).allowed
+    assert (await rl.acquire(TEAM, MODEL, 200, now_ms=0)).allowed
+    assert await rl.level(model_key(MODEL, "tpm")) == 0
+
+
+async def test_batch_borrows_the_whole_refill_rate(redis_client):
+    rl = reserved(redis_client)
+    assert (await rl.acquire(TEAM, MODEL, 800, batch=True, now_ms=0)).allowed  # down to the floor
+    admitted = 0
+    for i in range(1, 51):  # 100 tokens every 6 s for 5 minutes
+        if (await rl.acquire(TEAM, MODEL, 100, batch=True, now_ms=i * 6000)).allowed:
+            admitted += 100
+    assert admitted == 5000  # all of 1000/min, not 80 % of it
+
+
+async def test_team_buckets_have_no_reserve(redis_client):
+    rl = RateLimiter(redis_client, RateLimits(team_tpm=1000, interactive_reserve=0.2), timeout_s=1)
+    assert (await rl.acquire(TEAM, MODEL, 1000, batch=True, now_ms=0)).allowed
+
+
+async def test_oversized_for_batch_leaves_out_the_reserve(redis_client):
+    rl = reserved(redis_client, team_tpm=5000)
+    assert not rl.oversized(TEAM, MODEL, 800, batch=True)
+    assert rl.oversized(TEAM, MODEL, 801, batch=True)
+    assert not rl.oversized(TEAM, MODEL, 1000)
+    assert rl.oversized(TEAM, MODEL, 1001)
+
+
+def test_reserve_must_be_a_fraction():
+    with pytest.raises(ValueError):
+        RateLimits(interactive_reserve=1.0)
