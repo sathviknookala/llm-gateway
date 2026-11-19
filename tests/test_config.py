@@ -24,6 +24,7 @@ def test_defaults_are_valid():
         {"log_format": "xml"},
         {"loop_lag_interval_s": 0},
         {"shutdown_grace_s": -1},
+        {"sched_policy": "lottery"},
     ],
 )
 def test_rejects_bad_job_settings(bad):
