@@ -47,6 +47,9 @@ class Settings:
     job_retry_base_s: float = 1.0
     job_retry_cap_s: float = 60.0
     worker_concurrency: int = 8
+    # Which queued job a worker leases next: fifo, rr (round robin over teams)
+    # or wfq (weighted fair queuing in tokens). See llmgw.jobs.sched.
+    sched_policy: str = "wfq"
     worker_poll_s: float = 1.0
     worker_id: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
     # Observability
@@ -62,6 +65,8 @@ class Settings:
     shutdown_grace_s: float = 20.0
 
     def __post_init__(self) -> None:
+        if self.sched_policy not in ("fifo", "rr", "wfq"):
+            raise ValueError("sched_policy must be 'fifo', 'rr' or 'wfq'")
         if self.log_format not in ("console", "json"):
             raise ValueError("log_format must be 'console' or 'json'")
         if self.upstream_timeout_s + self.settle_timeout_s >= self.hold_ttl_s:
@@ -126,6 +131,7 @@ def load() -> Settings:
         job_retry_base_s=float(env("LLMGW_JOB_RETRY_BASE_S", "1")),
         job_retry_cap_s=float(env("LLMGW_JOB_RETRY_CAP_S", "60")),
         worker_concurrency=int(env("LLMGW_WORKER_CONCURRENCY", "8")),
+        sched_policy=env("LLMGW_SCHED_POLICY", "wfq"),
         worker_poll_s=float(env("LLMGW_WORKER_POLL_S", "1")),
         worker_id=env("LLMGW_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
         log_format=env("LLMGW_LOG_FORMAT", "console"),

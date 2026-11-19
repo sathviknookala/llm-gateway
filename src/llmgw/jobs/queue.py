@@ -20,7 +20,7 @@ attempt row and returns the stored outcome without writing anything.
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -77,12 +77,13 @@ class Job:
     created_at: datetime
     finished_at: datetime | None
     request_hash: bytes
+    started_at: datetime | None  # first lease
 
 
 _COLUMNS = (
     "id, team_id, hold_id, idempotency_key, model, request, prompt_estimate, max_tokens,"
     " state, attempts, max_attempts, lease_token, run_after, locked_until, deadline,"
-    " last_error, result, created_at, finished_at, request_hash"
+    " last_error, result, created_at, finished_at, request_hash, started_at"
 )
 
 
@@ -173,6 +174,7 @@ async def enqueue(
         prompt_estimate, max_tokens, max_attempts, deadline,
     )
     if row is not None:
+        await _activate(conn, team_id, row["id"])
         return _job(row), True
     # A concurrent submit with the same key committed first. Our place_hold
     # waited on the posting's unique index and replayed its hold.
@@ -182,21 +184,78 @@ async def enqueue(
     return _same_request(found, digest), False
 
 
-async def lease(conn: asyncpg.Connection | asyncpg.Pool, *, worker: str, lease_s: float) -> Job | None:
-    """Claim the next ready job (FIFO by run_after, id), skipping rows other workers hold."""
+async def _activate(conn: asyncpg.Connection, team_id: int, job_id: int) -> None:
+    """Start-time fair queuing's arrival rule, run in the enqueue's transaction.
+
+    A team with no other *ready* queued job wasn't waiting to be dispatched, so
+    it rejoins at the system clock: vtime = greatest(own, vclock). Running jobs
+    and jobs waiting out a backoff don't count as waiting, so time spent off the
+    queue can't be banked. A backlogged team only pays the EXISTS read, and is
+    never clamped. Scheduling state only: no money moves here.
+    """
+    waiting = await conn.fetchval(
+        """
+        SELECT EXISTS (SELECT 1 FROM jobs
+                        WHERE team_id = $1 AND id <> $2 AND state = 'queued'
+                          AND run_after <= now() AND deadline > now())
+        """,
+        team_id, job_id,
+    )
+    if waiting:
+        return
+    await conn.execute(
+        """
+        INSERT INTO team_sched (team_id, vtime)
+        VALUES ($1, coalesce((SELECT vclock FROM sched_clock), 0))
+        ON CONFLICT (team_id) DO UPDATE SET vtime = greatest(team_sched.vtime, EXCLUDED.vtime)
+        """,
+        team_id,
+    )
+
+
+# Sets the lease on a job row the caller picked (and locked, or locks here with SKIP LOCKED).
+_LEASE_SET = """
+    SET state = 'running', attempts = attempts + 1, lease_token = lease_token + 1,
+        locked_until = now() + make_interval(secs => $2), worker = $1, updated_at = now(),
+        started_at = coalesce(started_at, now())
+"""
+
+
+async def lease(
+    conn: asyncpg.Connection | asyncpg.Pool, *, worker: str, lease_s: float,
+    exclude_models: Sequence[str] = (),
+) -> Job | None:
+    """Claim the next ready job (FIFO by run_after, id), skipping rows other workers hold.
+
+    `exclude_models`: models the worker knows are paused or out of budget. Their
+    rows are scanned past, so a big backlog for one makes this O(backlog).
+    """
     row = await conn.fetchrow(
         f"""
-        UPDATE jobs
-           SET state = 'running', attempts = attempts + 1, lease_token = lease_token + 1,
-               locked_until = now() + make_interval(secs => $2), worker = $1, updated_at = now()
+        UPDATE jobs {_LEASE_SET}
          WHERE id = (SELECT id FROM jobs
                       WHERE state = 'queued' AND run_after <= now() AND deadline > now()
+                        AND model <> ALL($3::text[])
                       ORDER BY run_after, id
                       LIMIT 1
                         FOR UPDATE SKIP LOCKED)
         RETURNING {_COLUMNS}
         """,
-        worker, lease_s,
+        worker, lease_s, list(exclude_models),
+    )
+    return None if row is None else _job(row)
+
+
+async def lease_id(conn: asyncpg.Connection, job_id: int, *, worker: str, lease_s: float) -> Job | None:
+    """Lease one picked job if it is still queued and nobody holds its row. For `sched`."""
+    require_transaction(conn)
+    row = await conn.fetchrow(
+        f"""
+        UPDATE jobs {_LEASE_SET}
+         WHERE id = (SELECT id FROM jobs WHERE id = $3 AND state = 'queued' FOR UPDATE SKIP LOCKED)
+        RETURNING {_COLUMNS}
+        """,
+        worker, lease_s, job_id,
     )
     return None if row is None else _job(row)
 

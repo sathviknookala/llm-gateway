@@ -44,7 +44,7 @@ from llmgw import looplag, metrics
 from llmgw.config import Settings
 from llmgw.db import transaction
 from llmgw.gateway.meter import StreamMeter
-from llmgw.jobs import queue
+from llmgw.jobs import queue, sched
 from llmgw.jobs.errors import LeaseLost
 from llmgw.jobs.queue import Job, Outcome
 from llmgw.ledger.errors import InvalidHoldState
@@ -62,6 +62,7 @@ class _Attempt:
     job: Job
     price: Price | None
     reserved_tokens: int
+    leased: sched.Leased | None = None
     debited: bool = False
     meter: StreamMeter = field(default_factory=lambda: StreamMeter(collect=True))
     sent: bool = False
@@ -74,6 +75,7 @@ class _Attempt:
     refusal: str | None = None  # refused before sending: permanent
     hold_closed: bool = False  # the hold was closed by another path before the finish
     requeue_after_s: float | None = None  # rate limited before sending
+    blocked: tuple[str, ...] = ()  # scopes of the buckets that refused it
 
     @property
     def counted_cost(self) -> int:
@@ -123,8 +125,10 @@ class Worker:
                     tg.create_task(self._loop())
         finally:
             if self.finishing:
+                # A finish is the ledger write, a refund and the scheduling update, each bounded.
                 await asyncio.wait(
-                    self.finishing, timeout=self.settings.settle_timeout_s + self.settings.redis_timeout_s + 1
+                    self.finishing,
+                    timeout=2 * self.settings.settle_timeout_s + self.settings.redis_timeout_s + 1,
                 )
 
     async def _loop(self) -> None:
@@ -140,16 +144,19 @@ class Worker:
     async def run_one(self) -> Outcome | None:
         """Lease and run one job. None if nothing was ready."""
         s = self.settings
-        job = await queue.lease(self.pool, worker=s.worker_id, lease_s=s.job_lease_s)
-        if job is None:
+        leased = await sched.lease(
+            self.pool, policy=sched.Policy(s.sched_policy), worker=s.worker_id, lease_s=s.job_lease_s,
+        )
+        if leased is None:
             return None
+        job = leased.job
         # Bound for the call and the finish: the finish task copies this context.
         with structlog.contextvars.bound_contextvars(job_id=job.id, attempt=job.attempts, lease_token=job.lease_token):
             # Both timestamps are from the database clock: locked_until = now() + lease_s.
             waited = (job.locked_until - job.run_after).total_seconds() - s.job_lease_s
             metrics.JOB_QUEUE_WAIT.observe(max(0.0, waited))
             log.info("job_leased", job_id=job.id, attempt=job.attempts, token=job.lease_token)
-            a = _Attempt(job, s.prices.get(job.model), job.prompt_estimate + job.max_tokens)
+            a = _Attempt(job, s.prices.get(job.model), job.prompt_estimate + job.max_tokens, leased)
             try:
                 await self._admit(a)
                 if a.refusal is None and a.requeue_after_s is None:
@@ -177,6 +184,7 @@ class Worker:
         decision = await self.limiter.acquire(job.team_id, job.model, a.reserved_tokens)
         if not decision.allowed:
             a.requeue_after_s = max(0.001, decision.wait_ms / 1000)
+            a.blocked = decision.blocked
             a.error = "provider_budget_exhausted" if "model" in decision.blocked else "team_rate_limited"
             return
         a.debited = decision.debited
@@ -284,7 +292,28 @@ class Worker:
             if unused:
                 with anyio.CancelScope(shield=True):
                     await self.limiter.refund(a.job.team_id, a.job.model, unused)
+        with anyio.CancelScope(shield=True):
+            await self._reschedule(a)
         return outcome
+
+    async def _reschedule(self, a: _Attempt) -> None:
+        """Scheduling bookkeeping after the attempt. Best effort; never raises.
+
+        Correct the team's vtime on what the provider actually used (the lease
+        charged the estimate). If only the team's own bucket refused it, leave
+        the team out of rr / wfq picks until the bucket can fit it; a refusal
+        that involved the model bucket is the model's problem, not the team's
+        (the script reports one wait, the max over the blocking buckets).
+        """
+        if a.leased is None:
+            return
+        try:
+            with anyio.fail_after(self.settings.settle_timeout_s):
+                if a.blocked == ("team",) and a.requeue_after_s is not None:
+                    await sched.block_team(self.pool, a.job.team_id, a.requeue_after_s)
+                await sched.correct(self.pool, a.leased, used_tokens=self._used_tokens(a), sent=a.sent)
+        except Exception:
+            log.exception("job_reschedule_failed", job_id=a.job.id)
 
     @staticmethod
     def _count_close(a: _Attempt, outcome: Outcome) -> None:
