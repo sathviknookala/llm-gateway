@@ -115,6 +115,25 @@ async def test_seed_creates_funded_teams_with_working_keys(database_url, conn):
     assert await check_ledger(conn) == []
 
 
+async def test_seed_sets_weights_and_set_weight_changes_one(database_url, conn):
+    r = await asyncio.to_thread(run, database_url, "seed", "--teams", "3", "--weights", "1,1,3")
+    assert r.returncode == 0, r.stderr
+    ids = [t["team_id"] for t in json.loads(r.stdout)["teams"]]
+    weights = lambda: conn.fetch("SELECT weight FROM teams ORDER BY id")  # noqa: E731
+    assert [x["weight"] for x in await weights()] == [1, 1, 3]
+    r = await asyncio.to_thread(run, database_url, "set-weight", "--team-id", str(ids[0]), "--weight", "5")
+    assert r.returncode == 0, r.stderr
+    assert [x["weight"] for x in await weights()] == [5, 1, 3]
+    r = await asyncio.to_thread(run, database_url, "set-weight", "--team-id", "999", "--weight", "2")
+    assert r.returncode == 1
+
+
+async def test_seed_refuses_weights_that_do_not_match_the_teams(database_url, conn):
+    r = await asyncio.to_thread(run, database_url, "seed", "--teams", "3", "--weights", "1,2")
+    assert r.returncode != 0 and "--weights" in r.stderr
+    assert await conn.fetchval("SELECT count(*) FROM orgs") == 0
+
+
 async def test_seed_refuses_grants_the_fund_cannot_cover(database_url, conn):
     r = await asyncio.to_thread(run, database_url, "seed", "--teams", "3", "--fund", "500", "--grant", "300")
     assert r.returncode != 0
