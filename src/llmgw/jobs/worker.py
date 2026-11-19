@@ -49,7 +49,7 @@ from llmgw.jobs.errors import LeaseLost
 from llmgw.jobs.queue import Job, Outcome
 from llmgw.ledger.errors import InvalidHoldState
 from llmgw.pricing import Price, cost, estimate_output_tokens
-from llmgw.ratelimit import RateLimiter
+from llmgw.ratelimit import RateLimiter, parse_retry_after
 
 log = structlog.get_logger("llmgw.worker")
 
@@ -88,13 +88,6 @@ class _Attempt:
         return estimate_output_tokens(self.meter.content_chunks, self.meter.content_chars)
 
 
-def _retry_after(raw: str | None) -> float | None:
-    try:
-        return max(0.0, float(raw)) if raw is not None else None
-    except ValueError:
-        return None
-
-
 class Worker:
     def __init__(
         self,
@@ -114,6 +107,20 @@ class Worker:
         self.finishing: set[asyncio.Future[Outcome]] = set()
         # Test hook: awaited inside the shielded finish, before the ledger write.
         self.before_finish: Any = None
+        # model -> monotonic time until which this process leases none of its jobs:
+        # set when a model bucket refused an acquire or the provider answered 429,
+        # so a paused or shrunk budget doesn't churn lease -> refuse -> requeue.
+        self.model_wait_until: dict[str, float] = {}
+
+    def waiting_models(self) -> list[str]:
+        now = time.monotonic()
+        for m in [m for m, t in self.model_wait_until.items() if t <= now]:
+            del self.model_wait_until[m]
+        return list(self.model_wait_until)
+
+    def _wait_model(self, model: str, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        self.model_wait_until[model] = max(until, self.model_wait_until.get(model, 0.0))
 
     # --- loop ---
 
@@ -146,6 +153,7 @@ class Worker:
         s = self.settings
         leased = await sched.lease(
             self.pool, policy=sched.Policy(s.sched_policy), worker=s.worker_id, lease_s=s.job_lease_s,
+            exclude_models=self.waiting_models(),
         )
         if leased is None:
             return None
@@ -185,6 +193,8 @@ class Worker:
         if not decision.allowed:
             a.requeue_after_s = max(0.001, decision.wait_ms / 1000)
             a.blocked = decision.blocked
+            if "model" in decision.blocked:
+                self._wait_model(job.model, a.requeue_after_s)
             a.error = "provider_budget_exhausted" if "model" in decision.blocked else "team_rate_limited"
             return
         a.debited = decision.debited
@@ -257,7 +267,7 @@ class Worker:
                 kind = "status_429" if resp.status_code == 429 else (
                     "status_4xx" if 400 <= resp.status_code < 500 else "status_5xx")
                 metrics.UPSTREAM_ERRORS.labels("job", kind).inc()
-                a.retry_after_s = _retry_after(resp.headers.get("retry-after"))
+                a.retry_after_s = parse_retry_after(resp.headers.get("retry-after"))
                 await resp.aread()
                 return
             async for raw in resp.aiter_raw():
@@ -292,9 +302,22 @@ class Worker:
             if unused:
                 with anyio.CancelScope(shield=True):
                     await self.limiter.refund(a.job.team_id, a.job.model, unused)
+        if a.status == 429:
+            with anyio.CancelScope(shield=True):
+                await self._provider_429(a)
         with anyio.CancelScope(shield=True):
             await self._reschedule(a)
         return outcome
+
+    async def _provider_429(self, a: _Attempt) -> None:
+        """Feed a provider 429 back to the model's budget, and stop leasing that model here for its retry-after."""
+        if a.retry_after_s:
+            self._wait_model(a.job.model, a.retry_after_s)
+        if self.limiter is None:
+            return
+        cut = await self.limiter.provider_429(a.job.model, a.retry_after_s)
+        if cut is not None:
+            metrics.PROVIDER_BACKOFFS.labels("job", str(cut).lower()).inc()
 
     async def _reschedule(self, a: _Attempt) -> None:
         """Scheduling bookkeeping after the attempt. Best effort; never raises.

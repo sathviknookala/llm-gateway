@@ -63,7 +63,7 @@ from llmgw.ledger import holds
 from llmgw.ledger.errors import InsufficientCredits
 from llmgw.gateway.request import Refusal, parse_chat
 from llmgw.pricing import Price, cost, estimate_output_tokens
-from llmgw.ratelimit import RateLimiter
+from llmgw.ratelimit import RateLimiter, parse_retry_after
 
 log = structlog.get_logger("llmgw.gateway")
 
@@ -284,6 +284,7 @@ class ChatCompletions:
                 metrics.UPSTREAM_ERRORS.labels("sync", _status_kind(resp.status_code)).inc()
                 log.warning("upstream_error", request_id=call.request_id, status=resp.status_code)
                 if resp.status_code == 429:
+                    await self._provider_429(call.model, resp.headers.get("retry-after"))
                     retry = {"retry-after": resp.headers["retry-after"]} if "retry-after" in resp.headers else None
                     return await _send_error(send, 429, "provider rate limited", "upstream_rate_limited", retry)
                 if 400 <= resp.status_code < 500:
@@ -318,6 +319,15 @@ class ChatCompletions:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
             else:
                 await _send_error(send, status, message, code)
+
+    async def _provider_429(self, model: str, retry_after: str | None) -> None:
+        """Feed a provider 429 back to the model's budget (AIMD cut + pause). Never raises."""
+        if self.gw.limiter is None:
+            return
+        with anyio.CancelScope(shield=True):
+            cut = await self.gw.limiter.provider_429(model, parse_retry_after(retry_after))
+        if cut is not None:
+            metrics.PROVIDER_BACKOFFS.labels("sync", str(cut).lower()).inc()
 
     async def _refund_tokens(self, team_id: int, model: str, tokens: int, debited: bool) -> None:
         """Give unused tokens back to the TPM buckets. Best effort, shielded, never raises."""

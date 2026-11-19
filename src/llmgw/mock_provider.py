@@ -6,7 +6,8 @@ gateway forwards untouched:
 
     tokens         output tokens to generate (default 16), capped by max_tokens
     delay_ms       sleep before each token
-    status         reply with this HTTP error instead (429 adds Retry-After: 1)
+    status         reply with this HTTP error instead (429 adds Retry-After)
+    retry_after    seconds in that Retry-After (default 1)
     cut_after      drop the connection after this many tokens, before usage
     no_usage       finish normally but leave out the usage chunk
     prompt_tokens  report this prompt count instead of the mock's own count
@@ -126,7 +127,7 @@ def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: floa
             )
 
         if status := sc.get("status"):
-            headers = {"retry-after": "1"} if status == 429 else None
+            headers = {"retry-after": str(sc.get("retry_after", 1))} if status == 429 else None
             return JSONResponse(
                 {"error": {"message": f"mock error {status}", "type": "mock"}},
                 status_code=status, headers=headers,

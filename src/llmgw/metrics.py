@@ -32,6 +32,10 @@ INFLIGHT = Gauge("llmgw_inflight_streams", "Chat streams in flight in this proce
 HOLD_CLOSES = Counter("llmgw_hold_closes_total", "Holds closed", ["path", "op", "flagged"])
 HOLD_CLOSE_FAILURES = Counter("llmgw_hold_close_failures_total", "Closes given up on (left to the sweeper)", ["path"])
 UPSTREAM_ERRORS = Counter("llmgw_upstream_errors_total", "Provider calls that didn't finish normally", ["path", "kind"])
+PROVIDER_BACKOFFS = Counter(
+    "llmgw_provider_backoffs_total", "Provider 429s fed back to the model budget (cut: the scale was reduced)",
+    ["path", "cut"],
+)
 RATELIMIT_UNAVAILABLE = Counter(
     "llmgw_ratelimit_unavailable_total", "Redis calls that failed open", ["op"]
 )
