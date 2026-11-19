@@ -18,6 +18,8 @@ from llmgw.mock_provider import count_prompt_tokens
 from llmgw.pricing import DEFAULT_PRICES, cost, estimate_output_tokens
 from llmgw.ratelimit import ModelLimit, RateLimiter, RateLimits
 
+from conftest import metric
+
 from .conftest import GRANT, body, enqueue, expire_lease, make_due, worker_env
 
 PRICE = DEFAULT_PRICES["mock-small"]
@@ -267,6 +269,35 @@ async def test_worker_leaves_the_interactive_reserve_alone(conn, team, database_
     after = await job(conn, j.id)
     assert after.last_error == "provider_budget_exhausted" and mock.state.requests == []
     assert (await limiter.acquire(team.team_id, "mock-small", reserved)).allowed  # interactive still fits
+    assert await check_ledger(conn) == []
+
+
+async def test_a_provider_429_stops_leasing_that_model(conn, team, database_url, pool, mock, redis_client):
+    limits = RateLimits(provider={"mock-small": ModelLimit(tpm=100_000), "mock-large": ModelLimit(tpm=100_000)})
+    limiter = RateLimiter(redis_client, limits, timeout_s=1)
+    first = await submit(conn, team, status=429, retry_after=30)
+    second = await submit(conn, team, tokens=2)
+    async with conn.transaction():
+        large, _ = await queue.enqueue(
+            conn, team_id=team.team_id, model="mock-large", request={**body(mock={"tokens": 2}), "model": "mock-large"},
+            prompt_estimate=PROMPT_EST, max_tokens=50, amount=500, idempotency_key=None,
+            max_attempts=3, ttl_s=3600.0, hold_grace_s=60.0,
+        )
+    before = metric("llmgw_provider_backoffs_total", path="job", cut="true")
+    async with worker_env(database_url, pool, mock.url, limiter=limiter, sched_policy="fifo") as w:
+        assert await w.run_one() == Outcome.RETRYABLE
+        assert metric("llmgw_provider_backoffs_total", path="job", cut="true") == before + 1
+        # mock-small is excluded here for 30 s; the mock-large job still runs.
+        assert await w.run_one() == Outcome.SUCCEEDED
+        assert (await job(conn, large.id)).state == JobState.SUCCEEDED
+        assert await w.run_one() is None
+        # Another process (no local wait) is refused by the Redis pause, without calling upstream.
+        w.model_wait_until.clear()
+        sent = len(mock.state.requests)
+        assert await w.run_one() == Outcome.RATE_LIMITED
+        assert len(mock.state.requests) == sent
+    assert (await job(conn, second.id)).last_error == "provider_budget_exhausted"
+    assert (await job(conn, first.id)).attempts == 1
     assert await check_ledger(conn) == []
 
 

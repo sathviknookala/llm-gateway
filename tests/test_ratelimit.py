@@ -7,7 +7,7 @@ import pytest
 
 from conftest import metric
 
-from llmgw.ratelimit import ModelLimit, RateLimiter, RateLimits, model_key, team_key
+from llmgw.ratelimit import ModelLimit, RateLimiter, RateLimits, aimd_key, model_key, team_key
 
 TEAM = 1
 MODEL = "mock-small"
@@ -209,3 +209,111 @@ async def test_oversized_for_batch_leaves_out_the_reserve(redis_client):
 def test_reserve_must_be_a_fraction():
     with pytest.raises(ValueError):
         RateLimits(interactive_reserve=1.0)
+
+
+# --- AIMD on provider 429s ---
+
+def adaptive(client, tpm=1000, **kw) -> RateLimiter:
+    provider = kw.pop("provider", {MODEL: ModelLimit(tpm=tpm)})
+    return RateLimiter(client, RateLimits(provider=provider, **kw), timeout_s=1)
+
+
+async def test_a_429_halves_the_model_budget(redis_client):
+    rl = adaptive(redis_client)
+    assert await rl.provider_429(MODEL, None, now_ms=0) is True
+    assert not (await rl.acquire(TEAM, MODEL, 600, now_ms=0)).allowed
+    assert (await rl.acquire(TEAM, MODEL, 500, now_ms=0)).allowed  # a missing key starts at the scaled 500
+
+
+async def test_cuts_are_at_most_one_per_cooldown(redis_client):
+    rl = adaptive(redis_client, aimd_increase_per_s=1e-9)  # recovery negligible
+    assert await rl.provider_429(MODEL, None, now_ms=0) is True
+    assert await rl.provider_429(MODEL, None, now_ms=500) is False
+    assert await rl.scale(MODEL, now_ms=500) == pytest.approx(0.5, abs=1e-6)
+    assert await rl.provider_429(MODEL, None, now_ms=1500) is True
+    assert await rl.scale(MODEL, now_ms=1500) == pytest.approx(0.25, abs=1e-6)
+
+
+async def test_the_scale_bottoms_out_at_the_minimum(redis_client):
+    rl = adaptive(redis_client, aimd_increase_per_s=1e-9)
+    for i in range(10):
+        await rl.provider_429(MODEL, None, now_ms=i * 1000)
+    assert await rl.scale(MODEL, now_ms=10_000) == pytest.approx(0.1, abs=1e-6)
+
+
+async def test_the_scale_recovers_linearly(redis_client):
+    rl = adaptive(redis_client)  # +0.01 per second
+    await rl.provider_429(MODEL, None, now_ms=0)
+    assert await rl.scale(MODEL, now_ms=25_000) == pytest.approx(0.75)
+    assert not (await rl.acquire(TEAM, MODEL, 760, now_ms=25_000)).allowed
+    assert (await rl.acquire(TEAM, MODEL, 750, now_ms=25_000)).allowed
+    assert await rl.scale(MODEL, now_ms=50_000) == 1.0
+
+
+async def test_retry_after_pauses_the_model(redis_client):
+    rl = adaptive(redis_client)
+    await rl.provider_429(MODEL, 5.0, now_ms=0)
+    d = await rl.acquire(TEAM, MODEL, 1, now_ms=4_900)
+    assert not d.allowed and d.blocked == ("model",) and d.wait_ms == 100
+    assert (await rl.acquire(TEAM, MODEL, 1, now_ms=5_000)).allowed
+
+
+async def test_a_later_429_never_shortens_a_pause(redis_client):
+    rl = adaptive(redis_client)
+    await rl.provider_429(MODEL, 30.0, now_ms=0)
+    await rl.provider_429(MODEL, 1.0, now_ms=2_000)
+    assert not (await rl.acquire(TEAM, MODEL, 1, now_ms=10_000)).allowed
+
+
+async def test_a_request_that_fits_only_after_recovery_waits_for_it(redis_client):
+    """TPM 1000, reserve 0.2, scale cut to 0.5. Batch 600 fits the configured 800
+    but not the scaled 400: it needs s* = 0.75 (25 s at 0.01/s), then a refill
+    from 500 to 750 at 0.75 × 1/60 per ms (20 s)."""
+    rl = adaptive(redis_client, interactive_reserve=0.2)
+    await rl.provider_429(MODEL, None, now_ms=0)
+    d = await rl.acquire(TEAM, MODEL, 600, batch=True, now_ms=0)
+    assert not d.allowed and d.wait_ms == 45_000
+    assert (await rl.acquire(TEAM, MODEL, 600, batch=True, now_ms=45_000)).allowed
+
+
+async def test_a_missing_bucket_starts_at_the_scaled_capacity(redis_client):
+    other = "mock-large"
+    rl = adaptive(redis_client, provider={other: ModelLimit(tpm=1000)})
+    await rl.provider_429(other, None, now_ms=0)
+    assert not (await rl.acquire(TEAM, other, 600, now_ms=0)).allowed
+    assert (await rl.acquire(TEAM, other, 500, now_ms=0)).allowed
+
+
+async def test_team_buckets_ignore_the_model_scale_and_pause(redis_client):
+    rl = adaptive(redis_client, team_tpm=1000)
+    await rl.provider_429(MODEL, 60.0, now_ms=0)
+    d = await rl.acquire(TEAM, MODEL, 1, now_ms=0)
+    assert not d.allowed and d.blocked == ("model",)
+    assert (await rl.acquire(TEAM, "mock-large", 1000, now_ms=0)).allowed  # no model bucket there
+
+
+async def test_no_model_bucket_means_no_backoff(redis_client):
+    rl = RateLimiter(redis_client, RateLimits(team_tpm=1000), timeout_s=1)
+    assert await rl.provider_429(MODEL, 5.0, now_ms=0) is None
+    assert await redis_client.exists(aimd_key(MODEL)) == 0
+
+
+async def test_backoff_fails_open_when_redis_is_unreachable():
+    rl = RateLimiter.from_url(
+        f"redis://127.0.0.1:{_closed_port()}/0", RateLimits(provider={MODEL: ModelLimit(tpm=10)}), timeout_s=0.25
+    )
+    try:
+        before = metric("llmgw_ratelimit_unavailable_total", op="backoff")
+        assert await rl.provider_429(MODEL, 1.0) is None
+        assert metric("llmgw_ratelimit_unavailable_total", op="backoff") == before + 1
+    finally:
+        await rl.aclose()
+
+
+@pytest.mark.parametrize("bad", [
+    {"aimd_decrease": 1.0}, {"aimd_decrease": 0}, {"aimd_min_scale": 0}, {"aimd_increase_per_s": 0},
+    {"aimd_cooldown_s": -1},
+])
+def test_rejects_bad_aimd_settings(bad):
+    with pytest.raises(ValueError):
+        RateLimits(**bad)

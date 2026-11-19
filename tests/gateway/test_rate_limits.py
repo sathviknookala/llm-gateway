@@ -9,6 +9,8 @@ import socket
 
 import pytest
 
+from conftest import metric
+
 from llmgw import auth, mock_provider
 from llmgw.ledger import accounts, postings
 from llmgw.ratelimit import ModelLimit, RateLimits, model_key, team_key
@@ -148,6 +150,22 @@ async def test_a_job_that_only_fits_the_interactive_reserve_is_refused_at_enqueu
         status, _, _ = await chat(env.client, body(max_tokens=BIG + 50, tokens=2))
         assert status == 200
         await wait_closed(conn)
+    await assert_consistent(conn)
+
+
+async def test_a_provider_429_pauses_the_model_at_the_gateway(conn, limited, mock):
+    """The mock answers 429 with retry-after 30: the gateway passes it on and
+    pauses the model, so the next request is refused without reaching the mock."""
+    before = metric("llmgw_provider_backoffs_total", path="sync", cut="true")
+    async with limited(provider={"mock-small": ModelLimit(tpm=100_000)}) as env:
+        status, text, _ = await chat(env.client, body(status=429, retry_after=30))
+        assert status == 429 and "upstream_rate_limited" in text
+        status, text, headers = await chat(env.client, body(tokens=2))
+        assert status == 429 and "provider_budget_exhausted" in text
+        assert 25 <= int(headers["retry-after"]) <= 30
+        assert len(mock.state.requests) == 1
+        await wait_closed(conn)
+    assert metric("llmgw_provider_backoffs_total", path="sync", cut="true") == before + 1
     await assert_consistent(conn)
 
 
