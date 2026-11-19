@@ -121,6 +121,7 @@ def load() -> Settings:
             team_tpm=_opt_int(env("LLMGW_TEAM_TPM")),
             team_rpm=_opt_int(env("LLMGW_TEAM_RPM")),
             provider=parse_provider_limits(env("LLMGW_PROVIDER_LIMITS")),
+            interactive_reserve=float(env("LLMGW_INTERACTIVE_RESERVE", "0.2")),
         ),
         sweep_interval_s=float(env("LLMGW_SWEEP_INTERVAL_S", "5")),
         sweep_batch=int(env("LLMGW_SWEEP_BATCH", "500")),

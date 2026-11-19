@@ -65,9 +65,11 @@ async def submit(request: Request) -> JSONResponse:
     key = request.headers.get("idempotency-key")
     if key is not None and not 0 < len(key) <= MAX_KEY_LENGTH:
         return _error(400, f"`Idempotency-Key` must be 1-{MAX_KEY_LENGTH} characters", "invalid_request")
-    if gw.limiter is not None and gw.limiter.oversized(team_id, parsed.model, parsed.reserved_tokens):
+    # Batch: a model bucket admits jobs only above its interactive reserve, so a
+    # job that can't fit there would fail at the worker; refuse it now.
+    if gw.limiter is not None and gw.limiter.oversized(team_id, parsed.model, parsed.reserved_tokens, batch=True):
         return _error(
-            400, f"request needs up to {parsed.reserved_tokens} tokens, more than a rate-limit bucket holds",
+            400, f"request needs up to {parsed.reserved_tokens} tokens, more than a batch rate-limit bucket admits",
             "request_exceeds_rate_limit",
         )
 

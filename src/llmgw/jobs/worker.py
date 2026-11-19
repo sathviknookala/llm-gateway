@@ -178,10 +178,10 @@ class Worker:
             return
         if self.limiter is None:
             return
-        if self.limiter.oversized(job.team_id, job.model, a.reserved_tokens):
+        if self.limiter.oversized(job.team_id, job.model, a.reserved_tokens, batch=True):
             a.refusal = "request_exceeds_rate_limit"
             return
-        decision = await self.limiter.acquire(job.team_id, job.model, a.reserved_tokens)
+        decision = await self.limiter.acquire(job.team_id, job.model, a.reserved_tokens, batch=True)
         if not decision.allowed:
             a.requeue_after_s = max(0.001, decision.wait_ms / 1000)
             a.blocked = decision.blocked

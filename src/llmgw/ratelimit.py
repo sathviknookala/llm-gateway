@@ -42,8 +42,14 @@ WINDOW_MS = 60_000
 # that without losing anything: a missing key reads as a full bucket.
 KEY_TTL_MS = 2 * WINDOW_MS
 
-# KEYS: bucket keys. ARGV[1]: now in ms, or "" to use Redis TIME.
-# Then per bucket: capacity, rate per ms, cost, ttl ms.
+# Layout shared by every script (loops run to nbuckets, never #KEYS):
+# KEYS: the nbuckets bucket keys. ARGV[1]: now in ms, or "" to use Redis TIME;
+# ARGV[2]: nbuckets; ARGV[3]: reserve (fraction of a model bucket a batch
+# acquire may not take; 0 for interactive). Then per bucket, stride 5:
+# capacity, rate per ms, cost (or refund amount), ttl ms, scope (1 model, 0 team).
+_ARGS = 3
+_STRIDE = 5
+
 # Returns {1, 0} when admitted, else {0, wait_ms, i, j, ...} (1-based blocking indexes).
 _ACQUIRE = """
 local now
@@ -53,10 +59,13 @@ else
   local t = redis.call('TIME')
   now = tonumber(t[1]) * 1000 + tonumber(t[2]) / 1000
 end
+local n, reserve = tonumber(ARGV[2]), tonumber(ARGV[3])
 local levels, stamps, blocked, wait = {}, {}, {}, 0
-for i = 1, #KEYS do
-  local b = 1 + (i - 1) * 4
+for i = 1, n do
+  local b = 3 + (i - 1) * 5
   local cap, rate, cost = tonumber(ARGV[b + 1]), tonumber(ARGV[b + 2]), tonumber(ARGV[b + 3])
+  local floor = 0
+  if tonumber(ARGV[b + 5]) == 1 then floor = reserve * cap end
   local h = redis.call('HMGET', KEYS[i], 'level', 'ts')
   local level, ts = tonumber(h[1]), tonumber(h[2])
   if level == nil or ts == nil then level, ts = cap, now end
@@ -65,9 +74,9 @@ for i = 1, #KEYS do
     ts = now
   end
   levels[i], stamps[i] = level, ts
-  if level < cost then
+  if level - cost < floor then
     blocked[#blocked + 1] = i
-    local w = math.ceil((cost - level) / rate)
+    local w = math.ceil((cost + floor - level) / rate)
     if w > wait then wait = w end
   end
 end
@@ -76,8 +85,8 @@ if #blocked > 0 then
   for _, i in ipairs(blocked) do out[#out + 1] = i end
   return out
 end
-for i = 1, #KEYS do
-  local b = 1 + (i - 1) * 4
+for i = 1, n do
+  local b = 3 + (i - 1) * 5
   local cost, ttl = tonumber(ARGV[b + 3]), tonumber(ARGV[b + 4])
   redis.call('HSET', KEYS[i], 'level', string.format('%.17g', levels[i] - cost),
              'ts', string.format('%.17g', stamps[i]))
@@ -86,8 +95,9 @@ end
 return {1, 0}
 """
 
-# Same layout as _ACQUIRE, with the per-bucket cost being the amount to give back.
-# A missing key is a full bucket, so there is nothing to refund into it.
+# Same layout as _ACQUIRE, with the per-bucket cost being the amount to give
+# back; the reserve is ignored. A missing key is a full bucket, so there is
+# nothing to refund into it.
 _REFUND = """
 local now
 if ARGV[1] ~= '' then
@@ -96,8 +106,9 @@ else
   local t = redis.call('TIME')
   now = tonumber(t[1]) * 1000 + tonumber(t[2]) / 1000
 end
-for i = 1, #KEYS do
-  local b = 1 + (i - 1) * 4
+local n = tonumber(ARGV[2])
+for i = 1, n do
+  local b = 3 + (i - 1) * 5
   local cap, rate, amount, ttl = tonumber(ARGV[b + 1]), tonumber(ARGV[b + 2]),
                                  tonumber(ARGV[b + 3]), tonumber(ARGV[b + 4])
   local h = redis.call('HMGET', KEYS[i], 'level', 'ts')
@@ -130,8 +141,14 @@ class RateLimits:
     team_tpm: int | None = None
     team_rpm: int | None = None
     provider: dict[str, ModelLimit] = field(default_factory=dict)
+    # Share of each model bucket that batch (job) acquires may not take: burst
+    # room kept for interactive calls. Batch still gets the whole refill rate
+    # when interactive traffic is idle. Team buckets have no reserve.
+    interactive_reserve: float = 0.0
 
     def __post_init__(self) -> None:
+        if not 0 <= self.interactive_reserve < 1:
+            raise ValueError("interactive_reserve must be in [0, 1)")
         limits = [self.team_tpm, self.team_rpm]
         limits += [x for m in self.provider.values() for x in (m.tpm, m.rpm)]
         if any(x is not None and x <= 0 for x in limits):
@@ -223,17 +240,34 @@ class RateLimiter:
             out.append(Bucket("model", model_key(model, "rpm"), m.rpm))
         return out
 
-    def oversized(self, team_id: int, model: str, tokens: int) -> bool:
-        """True if `tokens` exceeds a TPM bucket's whole capacity: it could never be admitted."""
-        return any(tokens > b.capacity for b in self.token_buckets(team_id, model))
+    def _reserve(self, batch: bool) -> float:
+        return self.limits.interactive_reserve if batch else 0.0
 
-    async def acquire(self, team_id: int, model: str, tokens: int, *, now_ms: float | None = None) -> Decision:
-        """Debit `tokens` from the TPM buckets and 1 from the RPM buckets, all or nothing."""
+    def oversized(self, team_id: int, model: str, tokens: int, *, batch: bool = False) -> bool:
+        """True if `tokens` exceeds what a TPM bucket could ever admit: it never fits.
+
+        For batch, a model bucket admits at most capacity × (1 − reserve).
+        Always the configured capacity, never a temporarily reduced one.
+        """
+        reserve = self._reserve(batch)
+        return any(
+            tokens > b.capacity * (1 - reserve if b.scope == "model" else 1)
+            for b in self.token_buckets(team_id, model)
+        )
+
+    async def acquire(
+        self, team_id: int, model: str, tokens: int, *, batch: bool = False, now_ms: float | None = None
+    ) -> Decision:
+        """Debit `tokens` from the TPM buckets and 1 from the RPM buckets, all or nothing.
+
+        `batch` (job workers): model buckets keep `interactive_reserve` of
+        their capacity back for interactive calls.
+        """
         charges = [(b, tokens) for b in self.token_buckets(team_id, model)]
         charges += [(b, 1) for b in self.request_buckets(team_id, model)]
         if not charges:
             return Decision(allowed=True, debited=False)
-        keys, args = _layout(charges, now_ms)
+        keys, args = _layout(charges, now_ms, self._reserve(batch))
         try:
             async with asyncio.timeout(self.timeout_s):
                 result = await self._acquire(keys=keys, args=args)
@@ -267,9 +301,11 @@ class RateLimiter:
         return None if raw is None else float(raw)
 
 
-def _layout(charges: list[tuple[Bucket, int]], now_ms: float | None) -> tuple[list[str], list[str]]:
+def _layout(
+    charges: list[tuple[Bucket, int]], now_ms: float | None, reserve: float = 0.0
+) -> tuple[list[str], list[str]]:
     keys = [b.key for b, _ in charges]
-    args = ["" if now_ms is None else repr(float(now_ms))]
+    args = ["" if now_ms is None else repr(float(now_ms)), str(len(charges)), repr(float(reserve))]
     for b, amount in charges:
-        args += [str(b.capacity), repr(b.rate), str(amount), str(KEY_TTL_MS)]
+        args += [str(b.capacity), repr(b.rate), str(amount), str(KEY_TTL_MS), "1" if b.scope == "model" else "0"]
     return keys, args
