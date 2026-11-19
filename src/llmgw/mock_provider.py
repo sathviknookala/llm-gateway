@@ -15,8 +15,20 @@ gateway forwards untouched:
                    (job retries): the i-th request carrying `key` merges
                    script[min(i, len - 1)] over the fields above
 
-Provider limits (off unless set): `create_app(tpm=, rpm=)`, or
-LLMGW_MOCK_TPM / LLMGW_MOCK_RPM for `llmgw mock-provider`. Fixed 60 s windows.
+    type           the job type a scenario samples output length from
+
+Scenarios (`create_app(scenario=)`, or LLMGW_MOCK_SCENARIO for `llmgw
+mock-provider`): seeded output lengths per job type, latency, limits, fault
+rates and timed events; see `llmgw.mock_scenario`. Explicit `mock` fields
+above override what the scenario would do. Events fire on the app's clock
+(`create_app(clock=)`, default time.monotonic), checked at each request.
+
+Admin: `POST /mock/config` {"limits": {"tpm", "rpm"}, "faults": {...}} changes
+limits or fault rates now; `GET /mock/stats` returns the counters below.
+
+Provider limits (off unless set): `create_app(tpm=, rpm=)`, a scenario's
+`limits`, or LLMGW_MOCK_TPM / LLMGW_MOCK_RPM (which win over the scenario) for
+`llmgw mock-provider`. Fixed 60 s windows.
 RPM counts each admitted request; TPM counts prompt + completion tokens when a
 stream ends, which is what the gateway refunds against. A request arriving
 when the window's RPM is used up, or its counted tokens already reach TPM, gets
@@ -33,8 +45,8 @@ import asyncio
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import orjson
@@ -42,6 +54,9 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+
+from llmgw import mock_scenario
+from llmgw.mock_scenario import Scenario
 
 DEFAULT_TOKENS = 16
 
@@ -59,6 +74,10 @@ class MockState:
     rate_limited: int = 0  # 429s from the mock's own TPM/RPM limits
     script_calls: dict[str, int] = field(default_factory=dict)  # requests seen per `mock.key`
     sent_chunks: int = 0  # content chunks sent, all streams; lets tests wait for a stream in progress
+    tokens_served: int = 0  # prompt + completion tokens counted against the TPM window
+    faulted: int = 0  # requests a scenario turned into an error, a drop or missing usage
+    events_applied: int = 0
+    body_calls: dict[str, int] = field(default_factory=dict)  # requests seen per body (scenario draws)
 
 
 @dataclass
@@ -68,12 +87,13 @@ class _Window:
     tpm: int | None
     rpm: int | None
     window_s: float
+    clock: Callable[[], float] = time.monotonic
     start: float = 0.0
     requests: int = 0
     tokens: int = 0
 
     def _roll(self) -> float:
-        now = time.monotonic()
+        now = self.clock()
         if now - self.start >= self.window_s:
             self.start, self.requests, self.tokens = now, 0, 0
         return now
@@ -106,18 +126,65 @@ def _sse(obj: object) -> bytes:
     return b"data: " + orjson.dumps(obj) + b"\n\n"
 
 
-def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: float = 60.0) -> Starlette:
+def create_app(
+    *, tpm: int | None = None, rpm: int | None = None, window_s: float = 60.0,
+    scenario: Scenario | None = None, clock: Callable[[], float] = time.monotonic,
+) -> Starlette:
     state = MockState()
-    window = _Window(tpm, rpm, window_s)
+    if scenario is not None:
+        tpm = tpm if tpm is not None else scenario.tpm
+        rpm = rpm if rpm is not None else scenario.rpm
+    window = _Window(tpm, rpm, window_s, clock)
+    faults = dict(scenario.faults) if scenario is not None else {}
+    pending = list(scenario.events) if scenario is not None else []
+    started = clock()
+
+    def apply(changes: dict[str, Any]) -> None:
+        for k, v in changes.items():
+            group, name = k.split(".", 1)
+            if group == "limits":
+                setattr(window, name, None if v is None else int(v))
+            else:
+                faults[name] = float(v)
+
+    def apply_due_events() -> None:
+        elapsed = clock() - started
+        while pending and pending[0].at_s <= elapsed:
+            apply(pending.pop(0).set)
+            state.events_applied += 1
+
+    def scenario_fields(body: dict[str, Any]) -> dict[str, Any]:
+        """What the scenario does with this body, as `mock` fields (explicit ones override)."""
+        digest = mock_scenario.body_digest(body).hex()
+        n = state.body_calls.get(digest, 0)
+        state.body_calls[digest] = n + 1
+        plan = mock_scenario.plan(scenario, body, n, faults)
+        out: dict[str, Any] = {"tokens": plan.tokens, "_ttft_s": plan.ttft_s, "_per_token_s": plan.per_token_s}
+        if plan.fault is not None:
+            state.faulted += 1
+        if plan.fault == "error":
+            out["status"] = 503
+        elif plan.fault == "drop":
+            out["cut_after"] = plan.cut_after
+        elif plan.fault == "missing_usage":
+            out["no_usage"] = True
+        return out
 
     async def chat(request: Request) -> Response:
         body = await request.json()
         state.requests.append(body)
+        apply_due_events()
         sc: dict[str, Any] = body.get("mock") or {}
         if (key := sc.get("key")) is not None and sc.get("script"):
             i = state.script_calls.get(key, 0)
             state.script_calls[key] = i + 1
             sc = {**sc, **sc["script"][min(i, len(sc["script"]) - 1)]}
+        if scenario is not None:
+            explicit = sc
+            sc = {**scenario_fields(body), **explicit}
+            if "delay_ms" in explicit:
+                sc.pop("_ttft_s", None)
+                sc.pop("_per_token_s", None)
 
         if (wait := window.admit()) is not None:
             state.rate_limited += 1
@@ -143,10 +210,13 @@ def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: floa
         cid = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         delay = sc.get("delay_ms", 0) / 1000
+        ttft = sc.get("_ttft_s", 0.0)
+        per_token: tuple[float, ...] = sc.get("_per_token_s", ())
         cut_after = sc.get("cut_after")
 
         if not body.get("stream"):
             window.used(prompt + n)
+            state.tokens_served += prompt + n
             text = "".join(f"tok{i} " for i in range(n))
             return JSONResponse({
                 "id": cid, "object": "chat.completion", "created": created, "model": model,
@@ -166,6 +236,8 @@ def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: floa
         async def events() -> AsyncIterator[bytes]:
             sent = 0
             try:
+                if ttft:
+                    await asyncio.sleep(ttft)
                 yield chunk({"role": "assistant", "content": ""})
                 for i in range(n):
                     if cut_after is not None and i >= cut_after:
@@ -173,6 +245,8 @@ def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: floa
                         raise MockCut(f"cut after {cut_after} tokens")
                     if delay:
                         await asyncio.sleep(delay)
+                    elif i < len(per_token) and per_token[i] > 0:
+                        await asyncio.sleep(per_token[i])
                     yield chunk({"content": f"tok{i} "})
                     sent += 1
                     state.sent_chunks += 1
@@ -189,9 +263,33 @@ def create_app(*, tpm: int | None = None, rpm: int | None = None, window_s: floa
                 raise
             finally:
                 window.used(prompt + sent)
+                state.tokens_served += prompt + sent
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
-    app = Starlette(routes=[Route("/v1/chat/completions", chat, methods=["POST"])])
+    async def config(request: Request) -> Response:
+        raw = await request.json()
+        changes: dict[str, Any] = {}
+        for k, v in (raw.get("limits") or {}).items():
+            if k not in ("tpm", "rpm") or (v is not None and int(v) <= 0):
+                return JSONResponse({"error": f"bad limit {k}={v!r}"}, status_code=400)
+            changes[f"limits.{k}"] = v
+        for k, v in (raw.get("faults") or {}).items():
+            if k not in ("error_rate", "drop_stream_rate", "missing_usage_rate") or not 0 <= float(v) <= 1:
+                return JSONResponse({"error": f"bad fault {k}={v!r}"}, status_code=400)
+            changes[f"faults.{k}"] = v
+        apply(changes)
+        return JSONResponse({"tpm": window.tpm, "rpm": window.rpm, "faults": faults})
+
+    async def stats(request: Request) -> Response:
+        out = {k: v for k, v in asdict(state).items() if k not in ("requests", "script_calls", "body_calls")}
+        out.update(requests=len(state.requests), tpm=window.tpm, rpm=window.rpm, faults=faults)
+        return JSONResponse(out)
+
+    app = Starlette(routes=[
+        Route("/v1/chat/completions", chat, methods=["POST"]),
+        Route("/mock/config", config, methods=["POST"]),
+        Route("/mock/stats", stats, methods=["GET"]),
+    ])
     app.state.mock = state
     return app
