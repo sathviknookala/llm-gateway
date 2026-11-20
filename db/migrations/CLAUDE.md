@@ -1,5 +1,5 @@
 # db/migrations
-Responsibility: the ledger schema and every invariant the database enforces (triggers, CHECKs, unique indexes), plus gateway and queue tables (`api_keys`, `jobs`, `job_attempts`).
+Responsibility: the ledger schema and every invariant the database enforces (triggers, CHECKs, unique indexes), plus gateway and queue tables (`api_keys`, `jobs`, `job_attempts`) and scheduling state (`team_sched`, `sched_clock`).
 Not responsible for: ledger operations or mapping DB errors to Python errors (that's `src/llmgw/ledger/`).
 
 ## Contract
@@ -20,6 +20,7 @@ Not responsible for: ledger operations or mapping DB errors to Python errors (th
 - `V2__ledger_invariants.sql` — triggers: balance row per account, balances moved by entries, deferred sum-zero check, append-only guard.
 - `V3__api_keys.sql` — team API keys: SHA-256 hash (32 bytes, unique), display prefix, `revoked_at`.
 - `V4__jobs.sql` — `retry_loss` posting kind; `jobs` (one hold each, unique per team + idempotency key, `lease_token` fencing) and `job_attempts` (one row per finished attempt, PK `(job_id, attempt)`, at most one retry-loss posting each).
+- `V5__fair_scheduling.sql` — `team_sched` (per-team virtual time and `blocked_until`), `sched_clock` (one row, the system virtual clock), `jobs.started_at`, and `jobs_team_ready` for the fair pick. Scheduling state, not money: no invariants, every write an upsert, every read coalesced.
 
 ## Testing here
 - `uv run pytest tests/ledger/test_db_invariants.py` — applies all migrations to a fresh Postgres 17.

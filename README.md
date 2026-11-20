@@ -2,7 +2,7 @@
 
 LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 
-**Status:** milestones 1–5 implemented: the ledger (schema, API, concurrency tests, a Hypothesis state machine); the synchronous path, an OpenAI-compatible streaming endpoint that holds credits up front and settles exact usage, tested against a deterministic mock provider; Redis rate limits per team and a shared provider budget per model; a sweeper that expires abandoned holds; a Postgres job queue with atomic enqueue, fenced leases, retries, dead letters and retry-loss accounting; and a deployable stack (one container image, Docker Compose, Caddy) with Prometheus metrics, alerts, a Grafana dashboard, JSON logs, and a stated load test and fault test ([bench/RESULTS.md](bench/RESULTS.md)). Every load and fault number is test traffic against the mock provider.
+**Status:** milestones 1–6 implemented: the ledger (schema, API, concurrency tests, a Hypothesis state machine); the synchronous path, an OpenAI-compatible streaming endpoint that holds credits up front and settles exact usage, tested against a deterministic mock provider; Redis rate limits per team and a shared provider budget per model; a sweeper that expires abandoned holds; a Postgres job queue with atomic enqueue, fenced leases, retries, dead letters and retry-loss accounting; a deployable stack (one container image, Docker Compose, Caddy) with Prometheus metrics, alerts, a Grafana dashboard, JSON logs, and a stated load test and fault test ([bench/RESULTS.md](bench/RESULTS.md)); and fair scheduling: weighted fair queuing across teams in tokens, a reserve of the provider budget for interactive calls, AIMD on provider 429s, and a seeded experiment harness comparing FIFO, round robin and fair queuing (its results are not stated yet). Every load and fault number is test traffic against the mock provider.
 
 ## Layout
 
@@ -11,11 +11,11 @@ LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 | `db/migrations/` | Flyway migrations, plain SQL only (tests apply them without Flyway, so no `${placeholders}`) |
 | `src/llmgw/ledger/` | Ledger operations: accounts, idempotent postings, holds, and `check_ledger` |
 | `src/llmgw/gateway/` | `POST /v1/chat/completions`: authenticate, hold, stream through, settle; `POST /v1/jobs`, `GET /v1/jobs/{id}` |
-| `src/llmgw/jobs/` | Job queue operations and the worker |
-| `src/llmgw/ratelimit.py` | Redis token buckets: per-team limits and the shared provider budget |
+| `src/llmgw/jobs/` | Job queue operations, fair scheduling (`sched.py`) and the worker |
+| `src/llmgw/ratelimit.py` | Redis token buckets: per-team limits, the shared provider budget, the interactive reserve and AIMD |
 | `src/llmgw/sweeper.py` | Expires holds nobody closed, reclaims lost job leases, dead-letters overdue jobs |
 | `src/llmgw/pricing.py` | Price table and token estimates |
-| `src/llmgw/mock_provider.py` | Deterministic OpenAI-compatible provider with injectable faults |
+| `src/llmgw/mock_provider.py`, `mock_scenario.py` | Deterministic OpenAI-compatible provider with injectable faults and seeded scenario files |
 | `src/llmgw/db.py` | asyncpg pool and transaction helpers |
 | `tests/ledger/` | Schema invariant tests, operation tests, concurrency tests, Hypothesis state machine |
 | `tests/gateway/` | End-to-end tests against the mock provider on real sockets |
@@ -25,7 +25,7 @@ LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 | `tests/test_cli.py` | CLI modes as real processes, including SIGTERM mid-stream |
 | `Dockerfile`, `docker-compose.yml`, `ops/` | One image for every mode; the Compose stack with Prometheus, alert rules and Grafana |
 | `deploy/` | Single-VM deploy overlay (Caddy for TLS), script and setup notes |
-| `bench/` | k6 load test, fault harness with toxiproxy, and the stated results |
+| `bench/` | k6 load test, fault harness with toxiproxy, scheduling scenarios and their runner, and the stated results |
 
 ## Invariants enforced by the database
 
@@ -96,7 +96,18 @@ With `LLMGW_REDIS_URL` set, each request is checked against token buckets in Red
 
 A request is charged its worst case (estimated prompt plus the output cap, the same number that sizes the hold) against every bucket at once, all or nothing, and the unused part is refunded when the call ends. A request that could never fit a bucket gets 400 `request_exceeds_rate_limit`. If Redis is unreachable the gateway lets requests through: rate limiting goes loose for a while, but the ledger stays correct.
 
-The mock provider can enforce its own limits (`LLMGW_MOCK_TPM`, `LLMGW_MOCK_RPM`), returning 429 like a real provider. A test checks that a gateway budget below the provider's limit means the provider never refuses.
+**Interactive reserve.** Job workers (batch) can't take a model bucket below `LLMGW_INTERACTIVE_RESERVE` (default 0.2) of its capacity; synchronous calls can use all of it. Batch still gets the whole refill rate when interactive traffic is idle: what's kept back is burst room, so a spike of interactive calls during a batch backlog finds budget waiting. A job that would only fit inside the reserve is refused at submit.
+
+**Adapting to the provider (AIMD).** When the provider answers 429, the gateway or worker that saw it halves that model's buckets (capacity and refill) and pauses the model until the provider's `retry-after`; while paused, synchronous calls get 429 `provider_budget_exhausted` and workers stop leasing that model's jobs. The scale then grows back linearly. So a configured budget is an upper bound that the gateway shrinks to whatever the provider actually allows.
+
+| Setting | Default | |
+|---|---|---|
+| `LLMGW_AIMD_DECREASE` | 0.5 | scale multiplier per provider 429 |
+| `LLMGW_AIMD_COOLDOWN_S` | 1 | at most one cut per cooldown (a burst of 429s is one signal) |
+| `LLMGW_AIMD_MIN_SCALE` | 0.1 | floor |
+| `LLMGW_AIMD_INCREASE_PER_S` | 0.01 | linear recovery (0.5 back to 1.0 in 50 s) |
+
+The mock provider can enforce its own limits (`LLMGW_MOCK_TPM`, `LLMGW_MOCK_RPM`), returning 429 like a real provider. A test checks that a gateway budget below the provider's limit means the provider never refuses. With `LLMGW_MOCK_SCENARIO` it loads a seeded scenario file (output-length distributions per job type, latency, limits, fault rates, and timed events such as halving the limit mid-run); see `src/llmgw/mock_scenario.py` and `bench/scenarios/`.
 
 ## The job queue
 
@@ -131,7 +142,15 @@ The team pays only for the attempt that succeeds. Retry losses are posted agains
 | `LLMGW_WORKER_CONCURRENCY`, `LLMGW_WORKER_POLL_S` | 8, 1 | jobs in flight per worker process, idle poll interval |
 | `LLMGW_WORKER_ID` | `host:pid` | recorded on leased jobs |
 
-Scheduling is FIFO for now; fair queuing across teams and headroom for interactive traffic come later.
+### Scheduling
+
+Which queued job a worker leases next is set by `LLMGW_SCHED_POLICY`:
+
+- `wfq` (default): weighted fair queuing across teams, in tokens. Each team has a virtual time; leasing a job adds its estimate (prompt estimate plus the output cap) divided by the team's weight, and the next lease goes to the team whose next job would finish earliest in virtual time. When the attempt is over, the charge is corrected to the tokens the provider actually used: schedule on estimates, correct on actuals. A team that bursts 5,000 jobs can't starve one that submits 5, one huge job can't jump ahead of a stream of small ones, and a team that was idle rejoins at the current virtual time rather than cashing in its idle period.
+- `rr`: round robin over teams with a ready job, one job each, ignoring size and weight.
+- `fifo`: oldest ready job first.
+
+Weights are per team (`teams.weight`): `llmgw seed --weights 1,1,3`, or `llmgw set-weight --team-id N --weight W`. A team refused by its own rate limit is skipped until it can fit, so it can't hold up the others. Fair leases take one Postgres advisory lock, so each pick sees the previous one's charge (exact, at a few hundred leases per second); jobs record `started_at`, their first lease.
 
 ## The sweeper
 
@@ -193,7 +212,9 @@ Both run against the local Compose stack, bring it up themselves, and write raw 
 ```bash
 uv run python bench/run_load.py --rate 500 --job-rate 200 --duration 60s
 uv run python bench/faults.py --seed 42 --duration 300
+uv run python bench/scenarios.py --scenario bench/scenarios/burst.yaml   # fifo, rr and wfq
 ```
 
 - **Load** (k6): the same streaming load straight at the mock and through the gateway, so the difference is what the gateway adds; then job submissions until the queue drains. Ends with `check-ledger`.
 - **Faults**: traffic with mock faults mixed in (cuts, missing usage, provider errors, streams that outlast the upstream timeout), while a seeded schedule SIGKILLs and SIGTERMs the gateway and workers, cuts Redis for 10 s and Postgres for 2 s (toxiproxy, `docker-compose.faults.yml`). Afterwards: `check_ledger` is clean, every job is terminal, every stream read to the end was charged exactly its reported usage (or its close was lost to a crash and the hold expired, which is counted), and refused requests placed no hold.
+- **Scheduling** (`bench/scenarios.py`): each seeded scenario under fifo, rr and wfq, each from an empty database in its own Compose project (`bench/docker-compose.sched.yml`). Scenarios: one team bursts while another sends steady jobs; outputs that run far past or short of their estimates; the provider's limit halved mid-run; an interactive spike during a batch backlog. Reports Jain's fairness index over tokens ÷ weight, queue waits per team, interactive latency and 429s, budget utilization and provider 429s, and `check-ledger`.
