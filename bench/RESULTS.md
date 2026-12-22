@@ -1,8 +1,8 @@
 # Stated results
 
-All numbers here are **test traffic against the mock provider** on one machine, not a real provider and not real users. They measure the gateway's own cost and its behaviour under faults; provider latency is taken out by design (the mock replies in about a millisecond).
+All numbers here are **test traffic against the mock provider** on one machine, not a real provider and not real users. They measure the gateway's own cost, its behaviour under faults, and how it shares a limited budget. In the load runs provider latency is taken out by design (the mock replies in about a millisecond); the scheduling runs simulate it.
 
-Reproduce with `uv run python bench/run_load.py` and `uv run python bench/faults.py` (see the README). Raw output lands in `bench/results/` (gitignored).
+Reproduce with `uv run python bench/run_load.py`, `uv run python bench/faults.py` and `uv run python bench/scenarios.py` (see the README). Raw output lands in `bench/results/` (gitignored).
 
 ## Setup
 
@@ -80,3 +80,56 @@ Past about 250/s, admission time climbs while event-loop lag stays low, which po
 - Billed failed attempts went to retry loss (306,942 micro-credits in total on this database, earlier runs included); 4,212 postings in this run were flagged for reconciliation.
 
 **Not covered:** a provider that slows down mid-run through the network (a toxiproxy latency toxic added under live streams wedged toxiproxy 2.9.0's control API, so slow providers come from the mock instead), a SIGKILL timed exactly inside a commit (kills land at random points; the window is narrow), and anything multi-host.
+
+## Scheduling (2026-12-22)
+
+`bench/scenarios.py` against the mock provider: 1 gateway, 2 workers (concurrency 8 each), a fresh database per run. The gateway's provider budget is 30,000 TPM / 500 RPM and the mock allows 60,000 / 1,000. Each number is **one run**, so small differences mean little.
+
+**Time is compressed 4x** (`--time-scale 4`): limit windows, provider latency, arrivals and AIMD timings all run four times faster, and the times below are converted back to scenario seconds. Database and Redis round trips don't compress, so they weigh four times more than in real time. Burst was also run in real time as a check (below).
+
+**How to read it.** Share is each team's part of the tokens served in 10 s windows where both teams had jobs waiting throughout. Jain's index is over tokens ÷ weight in those windows: 1.0 is perfectly fair, 0.5 is one of two teams getting everything. Every run below drained, no job was lost, and `check-ledger` reported **0 problems**.
+
+### Fairness: fifo, rr and wfq
+
+| Scenario | Policy | Share A / B (fair is 50 / 50) | Jain | Windows | Median completion A / B |
+|---|---|---|---|---|---|
+| Burst: A sends 700 small jobs at once, B a steady stream of jobs about 8x larger | fifo | 86% / 14% | 0.653 | 6 | 12 s / 35 s |
+| | rr | 19% / 81% | 0.724 | 17 | 18 s / 14 s |
+| | **wfq** | **52% / 48%** | **0.998** | 7 | 18 s / 26 s |
+| Overrun: same estimates, but A's outputs run about 18x longer than B's | fifo | 64% / 36% | 0.928 | 19 | 24 s / 10 s |
+| | rr | 76% / 24% | 0.787 | 15 | 20 s / 25 s |
+| | **wfq** | **54% / 46%** | **0.994** | 15 | 32 s / 7 s |
+
+- fifo favours whoever queued first or asked for more. rr takes turns by job, so it favours the team with bigger jobs. wfq counts tokens and corrects each estimate after the job finishes, so neither helps a team.
+- Fairness moves waiting between teams rather than removing it. Goodput was about the same under every policy (572–598 tokens/s in burst, 515–526 in overrun, against a budget of 500/s plus a bucket that starts full).
+- With weights 1 : 2 (the limit-drop scenario below), wfq gave 34% / 66%, Jain 1.000 over 18 windows.
+
+**Compression check:** burst in real time gave the same ordering, with fifo 81% / 19% (0.724), rr 22% / 78% (0.758) and wfq 57% / 43% (0.983), and goodput within 2%. The shares differ from the 4x run by 3–5 points, so read the shares above as good to about that.
+
+### A provider limit that drops mid-run: no measurable gain from the AIMD cut
+
+The mock's limit falls from 60,000 to 15,000 TPM (half the gateway's budget) from 60 s to 180 s. wfq, weights 1 : 2:
+
+| On a provider 429 | Provider 429s / requests | Goodput | p95 completion A / B |
+|---|---|---|---|
+| Halve the budget, and pause until `retry-after` (default) | 3 / 251 | 470 tokens/s | 111 s / 105 s |
+| Pause only (`--aimd-decrease 0.99`) | 3 / 251 | 477 tokens/s | 106 s / 77 s |
+
+Honouring `retry-after` did the work here: both runs saw 3 refusals and similar goodput. Team B finished later with the cut, which fits a budget still recovering after the limit is restored, though one run each can't confirm that. The mock counts fixed windows and reports exactly when the next one opens, which is the easiest case for a pause. A provider with a sliding limit, or a missing or too-short `retry-after`, is where a cut should matter, and that isn't measured.
+
+### Interactive calls during a batch backlog: a small gain from the reserve
+
+160 batch jobs at the start, then about 1 interactive call per second from 30 s to 150 s (121 calls):
+
+| Interactive reserve | Refused (429 `provider_budget_exhausted`) | Interactive p95 | Batch goodput |
+|---|---|---|---|
+| 0.2 (default) | 0 of 121 | 0.86 s | 569 tokens/s |
+| 0 | 4 of 121 | 0.89 s | 628 tokens/s |
+
+The reserve removed the refusals, but there were few to remove: interactive calls here are about 80 tokens against batch jobs of about 800, so they often fit in what the bucket has refilled. Batch goodput was 9% lower with the reserve, partly because batch can't use the reserved fifth of the initially full bucket.
+
+### Budget sizing
+
+The gateway's budget is set to half the provider's limit on purpose. Its token bucket starts full, so in one fixed provider window it can admit up to twice its per-minute budget. Earlier runs with the budget at 90% of the limit drew provider 429s; at 50%, the runs with a steady limit drew none.
+
+**Not covered:** repeated runs or confidence intervals, more than two competing teams, real output-length distributions (these are illustrative), and a real provider.
