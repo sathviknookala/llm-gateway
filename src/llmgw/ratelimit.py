@@ -30,6 +30,7 @@ team key and a model key can't share a cluster slot.
 """
 
 import asyncio
+import math
 from dataclasses import dataclass, field
 
 import orjson
@@ -41,10 +42,6 @@ from llmgw import metrics
 
 log = structlog.get_logger("llmgw.ratelimit")
 
-WINDOW_MS = 60_000
-# Every bucket refills from empty in WINDOW_MS, so an idle key can expire after
-# that without losing anything: a missing key reads as a full bucket.
-KEY_TTL_MS = 2 * WINDOW_MS
 
 # Layout shared by every script (loops run to nbuckets, never #KEYS):
 # KEYS: the nbuckets bucket keys, then (acquire only, when a model bucket is
@@ -216,7 +213,7 @@ class ModelLimit:
 
 @dataclass(frozen=True)
 class RateLimits:
-    """Per-minute limits. None means no bucket (unlimited)."""
+    """Limits per window (a minute unless `window_s` says otherwise). None means no bucket (unlimited)."""
 
     team_tpm: int | None = None
     team_rpm: int | None = None
@@ -232,8 +229,14 @@ class RateLimits:
     aimd_increase_per_s: float = 0.01
     aimd_min_scale: float = 0.1
     aimd_cooldown_s: float = 1.0
+    # Every bucket refills from empty over this window; the "tpm" / "rpm"
+    # limits are per window. Shorter than 60 s only to compress time in
+    # experiments against the mock.
+    window_s: float = 60.0
 
     def __post_init__(self) -> None:
+        if self.window_s <= 0:
+            raise ValueError("window_s must be positive")
         if not 0 <= self.interactive_reserve < 1:
             raise ValueError("interactive_reserve must be in [0, 1)")
         if not 0 < self.aimd_decrease < 1 or not 0 < self.aimd_min_scale <= 1:
@@ -265,10 +268,17 @@ class Bucket:
     scope: str  # "team" or "model": which limit blocked, for the 429 code
     key: str
     capacity: int
+    window_ms: float
 
     @property
     def rate(self) -> float:
-        return self.capacity / WINDOW_MS
+        return self.capacity / self.window_ms
+
+    @property
+    def ttl_ms(self) -> int:
+        """A bucket refills from empty in one window, so an idle key can expire
+        after that without losing anything: a missing key reads as full."""
+        return math.ceil(2 * self.window_ms)
 
 
 @dataclass(frozen=True)
@@ -329,20 +339,24 @@ class RateLimiter:
     def token_buckets(self, team_id: int, model: str) -> list[Bucket]:
         out = []
         if self.limits.team_tpm is not None:
-            out.append(Bucket("team", team_key(team_id, "tpm"), self.limits.team_tpm))
+            out.append(Bucket("team", team_key(team_id, "tpm"), self.limits.team_tpm, self._window_ms))
         m = self.limits.provider.get(model)
         if m is not None and m.tpm is not None:
-            out.append(Bucket("model", model_key(model, "tpm"), m.tpm))
+            out.append(Bucket("model", model_key(model, "tpm"), m.tpm, self._window_ms))
         return out
 
     def request_buckets(self, team_id: int, model: str) -> list[Bucket]:
         out = []
         if self.limits.team_rpm is not None:
-            out.append(Bucket("team", team_key(team_id, "rpm"), self.limits.team_rpm))
+            out.append(Bucket("team", team_key(team_id, "rpm"), self.limits.team_rpm, self._window_ms))
         m = self.limits.provider.get(model)
         if m is not None and m.rpm is not None:
-            out.append(Bucket("model", model_key(model, "rpm"), m.rpm))
+            out.append(Bucket("model", model_key(model, "rpm"), m.rpm, self._window_ms))
         return out
+
+    @property
+    def _window_ms(self) -> float:
+        return self.limits.window_s * 1000
 
     def _reserve(self, batch: bool) -> float:
         return self.limits.interactive_reserve if batch else 0.0
@@ -450,5 +464,5 @@ def _layout(
     keys = [b.key for b, _ in charges]
     args = ["" if now_ms is None else repr(float(now_ms)), str(len(charges)), repr(float(reserve)), repr(inc_per_ms)]
     for b, amount in charges:
-        args += [str(b.capacity), repr(b.rate), str(amount), str(KEY_TTL_MS), "1" if b.scope == "model" else "0"]
+        args += [str(b.capacity), repr(b.rate), str(amount), str(b.ttl_ms), "1" if b.scope == "model" else "0"]
     return keys, args

@@ -126,6 +126,7 @@ def load() -> Settings:
             aimd_increase_per_s=float(env("LLMGW_AIMD_INCREASE_PER_S", "0.01")),
             aimd_min_scale=float(env("LLMGW_AIMD_MIN_SCALE", "0.1")),
             aimd_cooldown_s=float(env("LLMGW_AIMD_COOLDOWN_S", "1")),
+            window_s=float(env("LLMGW_RATE_WINDOW_S", "60")),
         ),
         sweep_interval_s=float(env("LLMGW_SWEEP_INTERVAL_S", "5")),
         sweep_batch=int(env("LLMGW_SWEEP_BATCH", "500")),
