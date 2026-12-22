@@ -28,6 +28,23 @@ async def test_refill_is_linear_and_wait_is_exact(redis_client):
     assert (await rl.acquire(TEAM, MODEL, 1, now_ms=100)).allowed
 
 
+async def test_window_sets_refill_and_key_expiry(redis_client):
+    """window_s 15: a limit of 600 refills over 15 s (0.04 per ms), and idle keys expire after two windows."""
+    rl = limiter(redis_client, team_tpm=600, provider={MODEL: ModelLimit(tpm=600)}, window_s=15)
+
+    assert (await rl.acquire(TEAM, MODEL, 600, now_ms=0)).allowed
+    d = await rl.acquire(TEAM, MODEL, 4, now_ms=0)
+    assert not d.allowed and d.blocked == ("team", "model") and d.wait_ms == 100
+    assert (await rl.acquire(TEAM, MODEL, 4, now_ms=100)).allowed
+    assert 0 < await redis_client.pttl(team_key(TEAM, "tpm")) <= 30_000
+    assert 0 < await redis_client.pttl(model_key(MODEL, "tpm")) <= 30_000
+
+
+def test_window_must_be_positive():
+    with pytest.raises(ValueError, match="window_s"):
+        RateLimits(window_s=0)
+
+
 async def test_slow_bucket_refills_under_frequent_calls(redis_client):
     """RPM 60 refills 0.001 per ms; calls every 0.5 ms must not round that away."""
     rl = limiter(redis_client, team_rpm=60)
