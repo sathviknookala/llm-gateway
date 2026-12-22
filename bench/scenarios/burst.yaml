@@ -1,10 +1,13 @@
-# One team bursts hundreds of small jobs while another sends steady medium jobs.
-# Under fifo B's jobs wait behind A's whole burst; under rr / wfq they don't.
+# One team bursts hundreds of small jobs while another sends medium jobs at
+# more than its fair share, for three minutes. Under fifo B's jobs wait
+# behind A's whole burst; under rr / wfq each team gets about half the budget.
+# The gateway budget is half the provider's TPM: its bucket starts full, so in
+# the provider's first fixed 60 s window it can admit up to twice its TPM.
 seed: 42
-duration_s: 90
-drain_timeout_s: 300
+duration_s: 180
+drain_timeout_s: 600
 gateway:
-  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}  # 90 % of the provider's
+  provider_limits: {mock-small: {tpm: 30000, rpm: 500}}
   interactive_reserve: 0.2
   workers: 2
   worker_concurrency: 8
@@ -13,8 +16,8 @@ workload:
     classify: {prompt_tokens: {dist: normal, mean: 60, sd: 10}, max_tokens: 20}
     generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
   teams:
-    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 800, at_s: 0}], mix: {classify: 1}}
-    - {name: B, weight: 1, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 90}], mix: {generate: 1}}
+    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 700, at_s: 0}], mix: {classify: 1}}
+    - {name: B, weight: 1, arrivals: [{type: poisson, rate_per_s: 0.8, start_s: 0, end_s: 180}], mix: {generate: 1}}
 provider:
   default_type: generate
   job_types:

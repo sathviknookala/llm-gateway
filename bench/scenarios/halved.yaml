@@ -1,10 +1,11 @@
-# The provider's limit is halved mid-run while the gateway's configured
-# budget stays at 90 % of the old one: AIMD has to find the new limit.
+# The provider's limit drops to half the gateway's budget for two minutes.
+# Run with the default AIMD cut and with --aimd-decrease 0.99 (retry-after
+# pause only) to compare. Teams weighted 1 : 2, both over their share.
 seed: 44
-duration_s: 60
-drain_timeout_s: 300
+duration_s: 200
+drain_timeout_s: 600
 gateway:
-  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}
+  provider_limits: {mock-small: {tpm: 30000, rpm: 500}}
   interactive_reserve: 0.2
   workers: 2
   worker_concurrency: 8
@@ -12,8 +13,8 @@ workload:
   job_types:
     generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
   teams:
-    - {name: A, weight: 1, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 60}], mix: {generate: 1}}
-    - {name: B, weight: 2, arrivals: [{type: poisson, rate_per_s: 1, start_s: 0, end_s: 60}], mix: {generate: 1}}
+    - {name: A, weight: 1, arrivals: [{type: poisson, rate_per_s: 0.4, start_s: 0, end_s: 200}], mix: {generate: 1}}
+    - {name: B, weight: 2, arrivals: [{type: poisson, rate_per_s: 0.7, start_s: 0, end_s: 200}], mix: {generate: 1}}
 provider:
   default_type: generate
   job_types:
@@ -21,4 +22,5 @@ provider:
   latency: {ttft_ms: {dist: lognormal, median: 400, sigma: 0.3}, tokens_per_s: 60, jitter: 0.2}
   limits: {tpm: 60000, rpm: 1000}
 events:
-  - {at_s: 30, set: {limits.tpm: 30000}}
+  - {at_s: 60, set: {limits.tpm: 15000}}
+  - {at_s: 180, set: {limits.tpm: 60000}}

@@ -1,11 +1,11 @@
-# Interactive traffic spikes during a batch backlog. The interactive reserve
-# keeps burst room on the model budget for synchronous calls; run with
-# --reserve 0 to compare.
+# Interactive traffic arrives during a batch backlog that holds the provider
+# budget at its limit. The interactive reserve keeps a floor on the model
+# bucket that batch acquires can't take; run with --reserve 0 to compare.
 seed: 45
-duration_s: 60
-drain_timeout_s: 300
+duration_s: 150
+drain_timeout_s: 600
 gateway:
-  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}
+  provider_limits: {mock-small: {tpm: 30000, rpm: 500}}
   interactive_reserve: 0.2
   workers: 2
   worker_concurrency: 8
@@ -14,11 +14,11 @@ workload:
     classify: {prompt_tokens: {dist: normal, mean: 60, sd: 10}, max_tokens: 20}
     generate: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
   teams:
-    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 150, at_s: 0}], mix: {generate: 1}}
-    - {name: B, weight: 1, arrivals: [{type: burst, jobs: 150, at_s: 0}], mix: {generate: 1}}
+    - {name: A, weight: 1, arrivals: [{type: burst, jobs: 80, at_s: 0}], mix: {generate: 1}}
+    - {name: B, weight: 1, arrivals: [{type: burst, jobs: 80, at_s: 0}], mix: {generate: 1}}
     - {name: C, weight: 1, arrivals: [], mix: {}}
   interactive:
-    - {team: C, rate_per_s: 2, start_s: 20, end_s: 50, type: classify}
+    - {team: C, rate_per_s: 1, start_s: 30, end_s: 150, type: classify}
 provider:
   default_type: generate
   job_types:

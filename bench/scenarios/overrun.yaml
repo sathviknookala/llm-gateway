@@ -1,11 +1,12 @@
 # Same estimates, very different actual output: A's jobs run close to
-# max_tokens, B's stop early. Scheduling on estimates alone (rr) gives A far
-# more tokens; wfq corrects on actuals.
+# max_tokens, B's stop early, and both ask for more than half the budget.
+# fifo serves in arrival order (A ~68 % of tokens), rr alternates jobs (A
+# ~77 %), wfq charges estimates and corrects on actuals (~50 %).
 seed: 43
-duration_s: 60
-drain_timeout_s: 300
+duration_s: 150
+drain_timeout_s: 600
 gateway:
-  provider_limits: {mock-small: {tpm: 54000, rpm: 900}}
+  provider_limits: {mock-small: {tpm: 30000, rpm: 500}}
   interactive_reserve: 0.2
   workers: 2
   worker_concurrency: 8
@@ -14,8 +15,8 @@ workload:
     long: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
     short: {prompt_tokens: {dist: normal, mean: 200, sd: 50}, max_tokens: 600}
   teams:
-    - {name: A, weight: 1, arrivals: [{type: poisson, rate_per_s: 1.5, start_s: 0, end_s: 60}], mix: {long: 1}}
-    - {name: B, weight: 1, arrivals: [{type: poisson, rate_per_s: 4, start_s: 0, end_s: 60}], mix: {short: 1}}
+    - {name: A, weight: 1, arrivals: [{type: poisson, rate_per_s: 0.9, start_s: 0, end_s: 150}], mix: {long: 1}}
+    - {name: B, weight: 1, arrivals: [{type: poisson, rate_per_s: 1.4, start_s: 0, end_s: 150}], mix: {short: 1}}
 provider:
   default_type: long
   job_types:
