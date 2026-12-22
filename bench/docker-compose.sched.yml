@@ -9,11 +9,17 @@ x-sched-env: &sched-env
   LLMGW_SCHED_POLICY: ${LLMGW_SCHED_POLICY:-wfq}
   LLMGW_PROVIDER_LIMITS: ${LLMGW_PROVIDER_LIMITS:-}
   LLMGW_INTERACTIVE_RESERVE: ${LLMGW_INTERACTIVE_RESERVE:-0.2}
+  LLMGW_AIMD_DECREASE: ${LLMGW_AIMD_DECREASE:-0.5}
   LLMGW_TEAM_TPM: ${LLMGW_TEAM_TPM:-}
   LLMGW_WORKER_CONCURRENCY: ${LLMGW_WORKER_CONCURRENCY:-8}
   # Short idle poll, so queue waits measure the scheduler rather than the poll.
-  LLMGW_WORKER_POLL_S: "0.1"
-  LLMGW_JOB_RETRY_CAP_S: "10"
+  LLMGW_WORKER_POLL_S: ${LLMGW_WORKER_POLL_S:-0.1}
+  LLMGW_JOB_RETRY_BASE_S: ${LLMGW_JOB_RETRY_BASE_S:-1}
+  LLMGW_JOB_RETRY_CAP_S: ${LLMGW_JOB_RETRY_CAP_S:-10}
+  # Time compression (scenarios.py --time-scale): shorter limit windows, faster AIMD.
+  LLMGW_RATE_WINDOW_S: ${LLMGW_RATE_WINDOW_S:-60}
+  LLMGW_AIMD_COOLDOWN_S: ${LLMGW_AIMD_COOLDOWN_S:-1}
+  LLMGW_AIMD_INCREASE_PER_S: ${LLMGW_AIMD_INCREASE_PER_S:-0.01}
 
 services:
   postgres:
@@ -26,7 +32,7 @@ services:
     environment:
       LLMGW_MOCK_SCENARIO: /scenarios/${LLMGW_BENCH_SCENARIO:-burst.yaml}
     volumes:
-      - ./bench/scenarios:/scenarios:ro
+      - ${LLMGW_BENCH_SCENARIOS_DIR:-./bench/scenarios}:/scenarios:ro
     ports:
       - "127.0.0.1:18100:8100"
 
