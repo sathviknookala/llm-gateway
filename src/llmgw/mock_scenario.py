@@ -16,6 +16,10 @@ for the bench's load generator):
     events:
       - {at_s: 180, set: {limits.tpm: 100000}}
 
+`limits.window_s` (default 60) is the length of the fixed window the TPM and
+RPM limits count over; experiments shorten it, with the gateway's
+`LLMGW_RATE_WINDOW_S`, to compress time.
+
 Distributions: `fixed` (value), `uniform` (low, high), `normal` (mean, sd),
 `lognormal` (median, sigma). Token counts are rounded and at least 1.
 
@@ -90,6 +94,7 @@ class Scenario:
     jitter: float = 0.0
     tpm: int | None = None
     rpm: int | None = None
+    window_s: float = 60.0
     faults: dict[str, float] = field(default_factory=dict)
     events: list[Event] = field(default_factory=list)
 
@@ -135,6 +140,9 @@ def parse(raw: dict[str, Any]) -> Scenario:
     for k in ("tpm", "rpm"):
         if limits.get(k) is not None and int(limits[k]) <= 0:
             raise ValueError(f"limits.{k} must be positive")
+    window_s = float(limits.get("window_s", 60))
+    if window_s <= 0:
+        raise ValueError("limits.window_s must be positive")
     faults_raw = prov.get("faults") or {}
     faults = {k: _rate(faults_raw.get(k), k) for k in ("error_rate", "drop_stream_rate", "missing_usage_rate")}
     if sum(faults.values()) > 1:
@@ -154,6 +162,7 @@ def parse(raw: dict[str, Any]) -> Scenario:
         jitter=jitter,
         tpm=int(limits["tpm"]) if limits.get("tpm") is not None else None,
         rpm=int(limits["rpm"]) if limits.get("rpm") is not None else None,
+        window_s=window_s,
         faults=faults,
         events=sorted(events, key=lambda e: e.at_s),
     )

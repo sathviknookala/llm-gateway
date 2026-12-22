@@ -127,14 +127,15 @@ def _sse(obj: object) -> bytes:
 
 
 def create_app(
-    *, tpm: int | None = None, rpm: int | None = None, window_s: float = 60.0,
+    *, tpm: int | None = None, rpm: int | None = None, window_s: float | None = None,
     scenario: Scenario | None = None, clock: Callable[[], float] = time.monotonic,
 ) -> Starlette:
     state = MockState()
     if scenario is not None:
         tpm = tpm if tpm is not None else scenario.tpm
         rpm = rpm if rpm is not None else scenario.rpm
-    window = _Window(tpm, rpm, window_s, clock)
+        window_s = window_s if window_s is not None else scenario.window_s
+    window = _Window(tpm, rpm, window_s if window_s is not None else 60.0, clock)
     faults = dict(scenario.faults) if scenario is not None else {}
     pending = list(scenario.events) if scenario is not None else []
     started = clock()
