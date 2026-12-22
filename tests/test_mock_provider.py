@@ -153,6 +153,7 @@ def test_latency_has_jitter_around_the_token_rate():
     {"faults": {"error_rate": 1.5}},
     {"faults": {"error_rate": 0.6, "drop_stream_rate": 0.6}},
     {"limits": {"tpm": -1}},
+    {"limits": {"window_s": 0}},
     {"default_type": "missing"},
 ])
 def test_bad_scenarios_are_refused(bad):
@@ -218,6 +219,18 @@ async def test_events_fire_on_the_injected_clock():
         clock.now += 30  # the event fires; same window (60 s), 3 requests already counted
         assert await chat_status(c, 9) == 429
     assert app.state.mock.events_applied == 1
+
+
+async def test_scenario_window_sets_the_limit_window():
+    clock = Clock()
+    app = mock_provider.create_app(scenario=fast(limits={"rpm": 1, "window_s": 15}), clock=clock)
+    async with client(app) as c:
+        assert await chat_status(c, 1) == 200
+        b = {**prompt(2, "a"), "stream": True}
+        r = await c.post("/v1/chat/completions", content=orjson.dumps(b))
+        assert r.status_code == 429 and r.headers["retry-after"] == "15"
+        clock.now += 15  # a 60 s window would still be closed
+        assert await chat_status(c, 3) == 200
 
 
 async def test_scenario_faults_reach_the_client():
