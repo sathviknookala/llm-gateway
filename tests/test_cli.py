@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -21,10 +22,10 @@ import orjson
 import pytest
 
 from gateway.conftest import Mock, serve
-from llmgw import auth, mock_provider
+from llmgw import auth, mock_provider, webhooks
 from llmgw.jobs import queue
 from llmgw.jobs.queue import JobState
-from llmgw.ledger import accounts, postings
+from llmgw.ledger import accounts, holds, postings
 from llmgw.ledger.checks import check_ledger
 from llmgw.ledger.models import HoldState
 
@@ -152,6 +153,23 @@ async def test_check_ledger_exit_codes(database_url, conn, team):
     assert f"account {t.available}" in r.stdout
 
 
+async def test_set_webhook_prints_the_secret_once(database_url, conn, team):
+    t, _ = team
+
+    async def cli(*args):
+        return await asyncio.to_thread(run, database_url, "set-webhook", "--team-id", *args)
+
+    r = await cli(str(t.team_id), "--url", "https://example.com/a")
+    assert r.returncode == 0 and r.stdout.startswith("whsec_"), r.stderr
+    r = await cli(str(t.team_id), "--url", "https://example.com/b")
+    assert r.returncode == 0 and r.stdout == ""
+    assert await conn.fetchval("SELECT url FROM team_webhooks") == "https://example.com/b"
+    assert (await cli(str(t.team_id), "--url", "http://example.com")).returncode == 2
+    assert (await cli("999", "--url", "https://example.com")).returncode == 1
+    assert (await cli(str(t.team_id), "--remove")).returncode == 0
+    assert (await cli(str(t.team_id), "--remove")).returncode == 1
+
+
 # --- SIGTERM ----------------------------------------------------------------------
 
 
@@ -196,6 +214,44 @@ async def test_sweeper_sigterm_exits_cleanly(database_url, conn, tmp_path):
         async with asyncio.timeout(5):
             assert await proc.wait() == 0, log.read_text()
     json_lines(log)
+
+
+async def test_hung_webhook_receiver_does_not_delay_hold_expiry(database_url, conn, team, tmp_path):
+    t, _ = team
+    connected = asyncio.Event()
+
+    async def hang(reader, writer):
+        connected.set()
+        with contextlib.suppress(ConnectionError):
+            await reader.read()  # until the sweeper gives up; never answers
+        writer.close()
+
+    receiver = await asyncio.start_server(hang, "127.0.0.1", 0)
+    port = receiver.sockets[0].getsockname()[1]
+    await webhooks.set_webhook(conn, team_id=t.team_id, url=f"http://127.0.0.1:{port}/")
+    async with conn.transaction():
+        await queue.enqueue(
+            conn, team_id=t.team_id, model="mock-small", request={}, prompt_estimate=1, max_tokens=1, amount=10,
+            idempotency_key=None, max_attempts=1, ttl_s=-1, hold_grace_s=60,  # past its deadline: dead at once
+        )
+    env = child_env(database_url, LLMGW_SWEEP_INTERVAL_S="0.1", LLMGW_WEBHOOK_POLL_S="0.1")
+    async with receiver, child(tmp_path, env, "sweeper") as (proc, log):
+        await asyncio.wait_for(connected.wait(), 10)
+        async with conn.transaction():
+            hold = await holds.place_hold(
+                conn, team_id=t.team_id, amount=10, request_id="late",
+                expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+
+        async def expired():
+            return (await holds.get_hold(conn, hold.id)).state == HoldState.EXPIRED
+
+        await until(expired, timeout=5, what="the hold to expire")  # the send times out only after 10 s
+        proc.send_signal(signal.SIGTERM)
+        async with asyncio.timeout(5):
+            assert await proc.wait() == 0, log.read_text()
+    row = await conn.fetchrow("SELECT state::text, attempts FROM webhook_outbox")
+    assert tuple(row) == ("pending", 1)
 
 
 async def test_gateway_sigterm_mid_stream_settles_the_hold(database_url, conn, team, mock, tmp_path):

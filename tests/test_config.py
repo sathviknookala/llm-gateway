@@ -25,9 +25,12 @@ def test_defaults_are_valid():
         {"loop_lag_interval_s": 0},
         {"shutdown_grace_s": -1},
         {"sched_policy": "lottery"},
+        {"webhook_concurrency": 0},
+        {"webhook_retry_base_s": 10, "webhook_retry_cap_s": 5},
+        {"webhook_timeout_s": 26, "webhook_lease_s": 30},  # the lease must cover the send and its finish
     ],
 )
-def test_rejects_bad_job_settings(bad):
+def test_rejects_bad_settings(bad):
     with pytest.raises(ValueError):
         Settings(**BASE, **bad)
 
