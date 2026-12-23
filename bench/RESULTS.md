@@ -15,34 +15,36 @@ Reproduce with `uv run python bench/run_load.py`, `uv run python bench/faults.py
 | Store | Postgres 17, Redis 7 (rate limits configured but no buckets set in the load runs, so no Redis calls) |
 | Load | k6 0.55.0, constant arrival rate; each reply is 64 tokens with no per-token delay |
 
-## Load (2026-11-12)
+## Load (2026-12-22)
 
 ### Stated run: 200 streams/s and 200 jobs/s, 60 s each
 
 | Synchronous path | p50 | p95 | p99 |
 |---|---|---|---|
 | Baseline: k6 straight to the mock | 1.2 ms | 1.5 ms | 1.6 ms |
-| Through the gateway | 3.4 ms | 4.0 ms | 6.6 ms |
-| **Added by the gateway** | **2.2 ms** | **2.5 ms** | |
+| Through the gateway | 3.6 ms | 4.3 ms | 39.5 ms |
+| **Added by the gateway** | **2.4 ms** | **2.7 ms** | |
 
 - 12,000 streams, 200.0/s achieved, 0 failed checks (every response was 200 and carried a usage block).
+- The p99 is start-up cost: the run begins on a gateway that has just started; the likely cause is each new database connection preparing its first queries. Four 20 s runs in a row against one gateway gave p99 54.5 ms, then 5.9, 6.2 and 6.3 ms.
+- Recording each provider call (milestone 7: one more INSERT and UPDATE in existing transactions) costs about 0.2 ms at p50 and 0.2–0.3 ms at p95 on a warm gateway. Warm p99 is unchanged (the same four runs on the code before it: 41.0, then 6.1, 6.1 and 5.9 ms).
 - The gateway's own admission histogram (auth, parse, hold commit, up to the upstream send) agrees: p95 2.4 ms.
 - Gateway event-loop lag p99 during the run: 1.0 ms, so the p95 above measures the design, not a starved loop.
 
 | Asynchronous path | |
 |---|---|
 | Submitted | 12,000 at 200/s, all accepted (202) |
-| Finished | 12,000 succeeded, 0 failed or dead; drained 61.8 s after the first submit (194 jobs/s) |
-| Queue wait, ready → leased | p50 479 ms, p95 948 ms |
+| Finished | 12,000 succeeded, 0 failed or dead; drained 61.9 s after the first submit (194 jobs/s) |
+| Queue wait, ready → leased | p50 42 ms, p95 877 ms |
 | Worker event-loop lag p99 | 4.7 ms |
 
-Queue wait is dominated by the worker's idle poll (`LLMGW_WORKER_POLL_S`, 1 s): a loop that finds nothing sleeps for a second, so a job arriving into an idle loop waits up to that long. Throughput kept pace with submissions.
+The tail of the queue wait is dominated by the worker's idle poll (`LLMGW_WORKER_POLL_S`, 1 s): a loop that finds nothing sleeps for a second, so a job arriving into an idle loop waits up to that long. Throughput kept pace with submissions.
 
 `llmgw check-ledger` afterwards: **0 problems**.
 
 ### Where it bends
 
-The same synchronous load at other rates (30–60 s runs, same setup):
+The same synchronous load at other rates (30–60 s runs, same setup), measured 2026-11-12, before call records were added, and not re-run since:
 
 | Rate | Gateway-added p50 | Gateway-added p95 | Admission p95 | Loop lag p99 | Refused |
 |---|---|---|---|---|---|
@@ -53,7 +55,7 @@ The same synchronous load at other rates (30–60 s runs, same setup):
 
 Past about 250/s, admission time climbs while event-loop lag stays low, which points at waiting for one of the gateway's 20 Postgres connections (a stream uses the pool three times: key lookup, hold, close) rather than CPU. At 500/s the gateway reached `max_inflight` (256) and refused the excess with 429 `capacity` instead of queueing without limit, as designed; one `/readyz` probe timed out on the busy pool. `check-ledger` reported 0 problems after every run, including the overloaded one. Raising the pool, caching key lookups, or running more gateway processes would move this point; none of that is measured here.
 
-## Faults (2026-11-12)
+## Faults (2026-12-22)
 
 `bench/faults.py --seed 42 --duration 300` on the Compose stack with `docker-compose.faults.yml`: toxiproxy in front of Postgres, Redis and the provider; 1 gateway, 4 workers, 1 sweeper; hold TTL 40 s, upstream timeout 20 s, lease 6 s, sweep every 2 s.
 
@@ -70,14 +72,16 @@ Past about 250/s, admission time climbs while event-loop lag stays low, which po
 | Redis unreachable for 10 s (limiter fails open) | 5 |
 | Postgres unreachable for 2 s (every app connection dropped) | 3 |
 
-**Result: pass.** After traffic stopped and faults healed, everything settled in 78 s, and:
+**Result: pass.** After traffic stopped and faults healed, everything settled in 86 s, and:
 
 - `check_ledger`: **0 problems** (balances match entries, every posting sums to zero, held balances match open holds, every job's hold matches its state).
-- **2,749 streams read to the end with a usage block: all 2,749 charged exactly their reported usage**, unflagged. None needed the expired-hold allowance.
-- Sync holds: 4,380 created for 4,379 admitted responses, plus 2,206 requests that got no response at all (gateway down or killed; most were clients retrying a dead port). 3,692 settled, 640 released, 48 expired by the sweeper (their close was lost: a gateway SIGKILL mid-stream, or a Postgres cut longer than the close's retries). None left open.
-- Every provider error that must release (429, passthrough 4xx; 429 of them) was covered by released or expired holds; settled holds stayed within the 200s, timeouts and cut-offs that may settle.
-- 1,020 jobs accepted: 729 succeeded, 50 failed (provider 400), 241 dead. The dead ones are the bodies that fail every attempt (always 503, always 429, always cut, always slower than the timeout), which run out of their 5 attempts. Every succeeded job's hold is settled; nothing was left queued or running.
-- Billed failed attempts went to retry loss (306,942 micro-credits in total on this database, earlier runs included); 4,212 postings in this run were flagged for reconciliation.
+- **2,653 streams read to the end with a usage block: all 2,653 charged exactly their reported usage**, unflagged. None needed the expired-hold allowance.
+- Sync holds: 4,222 created for 4,222 admitted responses, plus 2,127 requests that got no response at all (gateway down or killed; most were clients retrying a dead port). 3,575 settled, 599 released, 48 expired by the sweeper (their close was lost: a gateway SIGKILL mid-stream, or a Postgres cut longer than the close's retries). None left open.
+- Every provider error that must release (429, passthrough 4xx; 403 of them) was covered by released or expired holds; settled holds stayed within the 200s, timeouts and cut-offs that may settle.
+- 1,008 jobs accepted: 718 succeeded, 50 failed (provider 400), 240 dead. The dead ones are the bodies that fail every attempt (always 503, always 429, always cut, always slower than the timeout), which run out of their 5 attempts. Every succeeded job's hold is settled; nothing was left queued or running.
+- Billed failed attempts went to retry loss (44,078 micro-credits); 1,628 calls were booked on an estimate.
+
+**How far the books drift from the bill.** The mock keeps its own bill, which the books never see. It billed 701,537 micro-credits and the books said 728,158: **3.8% too high**. A cut stream is booked on a deliberately pessimistic prompt estimate, which outweighs the 93 calls nobody reported (booked at 0). A quarter of the finished calls here were estimated, by design of the traffic, so this is not a rate to expect in normal use. `llmgw reconciler` found the same 26,621, `--apply` posted the correction, a second run found 0, and `check_ledger` stayed clean. This is the mock's export, not a real provider's.
 
 **Not covered:** a provider that slows down mid-run through the network (a toxiproxy latency toxic added under live streams wedged toxiproxy 2.9.0's control API, so slow providers come from the mock instead), a SIGKILL timed exactly inside a commit (kills land at random points; the window is narrow), and anything multi-host.
 

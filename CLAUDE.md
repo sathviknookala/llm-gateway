@@ -55,6 +55,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 ## Gotchas
 - `jobs.started_at` is the first lease, and a budget refusal requeues the job, so it doesn't say when a job stopped waiting; `bench/scenarios.py` reads the last `job_leased` log line instead.
 - The mock's scenario events run on its own clock from process start; `bench/scenarios.py` applies them through `/mock/config` instead.
+- Pass enum values as `$n::text::call_state`, not `$n::call_state`: asyncpg looks up an unknown parameter type once per connection (about 10 ms), which shows in p99 after a restart.
 - The sum-zero check is deferred to COMMIT, so an unbalanced posting fails when `transaction()` exits, not at the INSERT.
 - Hold closes after a cancelled stream, and the worker's attempt finishes, run as their own task under `anyio.CancelScope(shield=True)`; see `src/llmgw/gateway/CLAUDE.md` and `src/llmgw/jobs/CLAUDE.md`.
 - Job fencing uses `jobs.lease_token`, not `attempts`: a rate-limit requeue gives an attempt back.
