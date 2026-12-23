@@ -26,6 +26,7 @@ def test_defaults_are_valid():
         {"shutdown_grace_s": -1},
         {"sched_policy": "lottery"},
         {"webhook_concurrency": 0},
+        {"reconcile_lag_s": 60},  # calls from the window could still be reporting
         {"webhook_retry_base_s": 10, "webhook_retry_cap_s": 5},
         {"webhook_timeout_s": 26, "webhook_lease_s": 30},  # the lease must cover the send and its finish
     ],

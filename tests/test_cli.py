@@ -37,9 +37,9 @@ def child_env(database_url: str, **extra: str) -> dict[str, str]:
     return {**env, "LLMGW_DATABASE_URL": database_url, "LLMGW_LOG_FORMAT": "json", **extra}
 
 
-def run(database_url: str, *args: str) -> subprocess.CompletedProcess[str]:
+def run(database_url: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "llmgw", *args], env=child_env(database_url),
+        [sys.executable, "-m", "llmgw", *args], env=child_env(database_url, **env),
         capture_output=True, text=True, timeout=60,
     )
 
@@ -168,6 +168,30 @@ async def test_set_webhook_prints_the_secret_once(database_url, conn, team):
     assert (await cli("999", "--url", "https://example.com")).returncode == 1
     assert (await cli(str(t.team_id), "--remove")).returncode == 0
     assert (await cli(str(t.team_id), "--remove")).returncode == 1
+
+
+async def test_reconciler_exit_codes(database_url, conn, team, mock):
+    t, _ = team
+    hour = datetime(2026, 1, 5, 10, tzinfo=UTC)
+    mock.state.billed[int(hour.timestamp()), "mock-small"] = mock_provider.Billed(1, 100, 10)
+
+    async def cli(*args):
+        return await asyncio.to_thread(
+            run, database_url, "reconciler", "--org-id", *args, LLMGW_UPSTREAM_URL=mock.url,
+        )
+
+    window = ("--from", "2026-01-05T10:00", "--to", "2026-01-05T11:00")
+    r = await cli(str(t.org_id), *window)
+    assert r.returncode == 1 and "drift found, not applied: 0.000140 credits" in r.stdout, r.stderr
+    r = await cli(str(t.org_id), *window, "--apply")
+    assert r.returncode == 2 and "--max-drift-pct" in r.stderr
+    r = await cli(str(t.org_id), *window, "--apply", "--max-drift-pct", "inf")
+    assert r.returncode == 0 and "drift corrected" in r.stdout, r.stderr
+    r = await cli(str(t.org_id), *window)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (await cli("999", *window)).returncode == 2
+    assert (await cli(str(t.org_id), "--to", "2999-01-01T00:00")).returncode == 2
+    assert await check_ledger(conn) == []
 
 
 # --- SIGTERM ----------------------------------------------------------------------
