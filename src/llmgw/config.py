@@ -52,6 +52,16 @@ class Settings:
     sched_policy: str = "wfq"
     worker_poll_s: float = 1.0
     worker_id: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
+    # Webhook delivery (sweeper process). About 5 hours of retries before `dead`.
+    webhook_timeout_s: float = 10.0
+    webhook_lease_s: float = 30.0
+    webhook_max_attempts: int = 15
+    webhook_retry_base_s: float = 10.0
+    webhook_retry_cap_s: float = 3600.0
+    webhook_concurrency: int = 8
+    # Attempts in flight for one team, so a slow receiver can't take every slot.
+    webhook_per_team: int = 2
+    webhook_poll_s: float = 1.0
     # Observability
     log_format: str = "console"
     log_level: str = "info"
@@ -83,6 +93,16 @@ class Settings:
             raise ValueError("job_retry_cap_s must be at least job_retry_base_s, both non-negative")
         if self.job_heartbeat_s * 2 > self.job_lease_s:
             raise ValueError("job_heartbeat_s must be at most half of job_lease_s")
+        webhook = (
+            self.webhook_timeout_s, self.webhook_max_attempts, self.webhook_concurrency, self.webhook_per_team,
+            self.webhook_poll_s,
+        )
+        if any(x <= 0 for x in webhook):
+            raise ValueError("webhook settings must be positive")
+        if self.webhook_retry_base_s < 0 or self.webhook_retry_cap_s < self.webhook_retry_base_s:
+            raise ValueError("webhook_retry_cap_s must be at least webhook_retry_base_s, both non-negative")
+        if self.webhook_timeout_s + self.settle_timeout_s >= self.webhook_lease_s:
+            raise ValueError("webhook_lease_s must exceed webhook_timeout_s + settle_timeout_s")
 
     @property
     def job_hold_grace_s(self) -> float:
@@ -140,6 +160,14 @@ def load() -> Settings:
         sched_policy=env("LLMGW_SCHED_POLICY", "wfq"),
         worker_poll_s=float(env("LLMGW_WORKER_POLL_S", "1")),
         worker_id=env("LLMGW_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}",
+        webhook_timeout_s=float(env("LLMGW_WEBHOOK_TIMEOUT_S", "10")),
+        webhook_lease_s=float(env("LLMGW_WEBHOOK_LEASE_S", "30")),
+        webhook_max_attempts=int(env("LLMGW_WEBHOOK_MAX_ATTEMPTS", "15")),
+        webhook_retry_base_s=float(env("LLMGW_WEBHOOK_RETRY_BASE_S", "10")),
+        webhook_retry_cap_s=float(env("LLMGW_WEBHOOK_RETRY_CAP_S", "3600")),
+        webhook_concurrency=int(env("LLMGW_WEBHOOK_CONCURRENCY", "8")),
+        webhook_per_team=int(env("LLMGW_WEBHOOK_PER_TEAM", "2")),
+        webhook_poll_s=float(env("LLMGW_WEBHOOK_POLL_S", "1")),
         log_format=env("LLMGW_LOG_FORMAT", "console"),
         log_level=env("LLMGW_LOG_LEVEL", "info"),
         metrics_port=_opt_int(env("LLMGW_METRICS_PORT")),

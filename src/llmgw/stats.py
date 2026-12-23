@@ -47,6 +47,15 @@ async def collect(pool: asyncpg.Pool) -> None:
             """
         )
         flagged = await conn.fetchval("SELECT count(*) FROM postings WHERE flagged")
+        webhooks = await conn.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE state = 'pending') AS pending,
+                   count(*) FILTER (WHERE state = 'dead') AS dead,
+                   coalesce(extract(epoch FROM now() - min(created_at) FILTER (WHERE state = 'pending')), 0)::float8
+                       AS oldest
+              FROM webhook_outbox WHERE state IN ('pending', 'dead')
+            """
+        )
 
     for state in JOB_STATES:
         metrics.JOBS.labels(state).set(by_state.get(state, 0))
@@ -57,6 +66,9 @@ async def collect(pool: asyncpg.Pool) -> None:
         metrics.HOLD_OLDEST_OPEN.labels(kind).set(row["oldest"] if row else 0)
     metrics.RETRY_LOSS.set(retry_loss)
     metrics.FLAGGED_POSTINGS.set(flagged)
+    metrics.WEBHOOKS_PENDING.set(webhooks["pending"])
+    metrics.WEBHOOKS_DEAD.set(webhooks["dead"])
+    metrics.WEBHOOK_OLDEST_PENDING.set(webhooks["oldest"])
 
 
 async def check(pool: asyncpg.Pool) -> list[str]:

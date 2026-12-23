@@ -7,6 +7,9 @@ Lock order, on every path: the job row first, then its hold row, then balance
 rows (which the ledger locks in account_id order), then the provider_calls row.
 Nothing locks a hold and then its job.
 
+Every ending of a job (`complete`, `_finish`) writes its webhook event in the
+same transaction (`llmgw.webhooks.enqueue`).
+
 A finish that made a provider call passes its `CallReport`, recorded with the
 attempt row (`llmgw.calls`); a reclaim records the call as `unknown`.
 
@@ -32,7 +35,7 @@ from typing import Any
 import asyncpg
 import orjson
 
-from llmgw import calls
+from llmgw import calls, webhooks
 from llmgw.calls import CallReport, CallState
 from llmgw.db import require_transaction
 from llmgw.jobs.errors import JobConflict, JobNotFound, LeaseLost
@@ -387,13 +390,17 @@ async def complete(
     await _insert_attempt(conn, job_id, attempt, Outcome.SUCCEEDED, cost=settled.charged,
                           flagged=flagged or settled.uncovered > 0)
     await _record_call(conn, job, attempt, call, sent_at, settled.charged)
-    await conn.execute(
+    finished_at = await conn.fetchval(
         """
         UPDATE jobs SET state = 'succeeded', result = $2::jsonb, locked_until = NULL,
                         finished_at = now(), updated_at = now(), last_error = NULL
          WHERE id = $1
+        RETURNING finished_at
         """,
         job_id, orjson.dumps(result).decode(),
+    )
+    await webhooks.enqueue(
+        conn, job_id=job_id, team_id=job.team_id, state=str(JobState.SUCCEEDED), finished_at=finished_at
     )
     return Outcome.SUCCEEDED
 
@@ -404,15 +411,17 @@ async def _release_if_held(conn: asyncpg.Connection, hold_id: int) -> None:
         await holds.release(conn, hold_id=hold_id)
 
 
-async def _finish(conn: asyncpg.Connection, job_id: int, state: JobState, error: str) -> None:
-    await conn.execute(
+async def _finish(conn: asyncpg.Connection, job: Job, state: JobState, error: str) -> None:
+    finished_at = await conn.fetchval(
         """
         UPDATE jobs SET state = $2::job_state, locked_until = NULL, finished_at = now(),
                         updated_at = now(), last_error = $3
          WHERE id = $1
+        RETURNING finished_at
         """,
-        job_id, str(state), error,
+        job.id, str(state), error,
     )
+    await webhooks.enqueue(conn, job_id=job.id, team_id=job.team_id, state=str(state), finished_at=finished_at)
 
 
 async def _requeue(conn: asyncpg.Connection, job_id: int, delay_s: float, error: str | None) -> None:
@@ -462,7 +471,7 @@ async def fail_attempt(
     await _record_call(conn, job, attempt, call, sent_at, cost)
     if permanent or job.attempts >= job.max_attempts:
         await _release_if_held(conn, job.hold_id)
-        await _finish(conn, job_id, JobState.FAILED if permanent else JobState.DEAD, error)
+        await _finish(conn, job, JobState.FAILED if permanent else JobState.DEAD, error)
     else:
         delay = backoff(attempt, retry_after_s, base_s=base_s, cap_s=cap_s, rand=rand)
         await _requeue(conn, job_id, delay, error)
@@ -508,7 +517,7 @@ async def reclaim(
     past_deadline = await conn.fetchval("SELECT $1::timestamptz <= now()", job.deadline)
     if job.attempts >= job.max_attempts or past_deadline:
         await _release_if_held(conn, job.hold_id)
-        await _finish(conn, job_id, JobState.DEAD, "lease_lost")
+        await _finish(conn, job, JobState.DEAD, "lease_lost")
         return JobState.DEAD
     await _requeue(conn, job_id, backoff(job.attempts, None, base_s=base_s, cap_s=cap_s, rand=rand), "lease_lost")
     return JobState.QUEUED
@@ -525,5 +534,5 @@ async def expire_deadline(conn: asyncpg.Connection, job_id: int) -> bool:
         return False
     job = await _lock(conn, job_id)
     await _release_if_held(conn, job.hold_id)
-    await _finish(conn, job_id, JobState.DEAD, "deadline")
+    await _finish(conn, job, JobState.DEAD, "deadline")
     return True

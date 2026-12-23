@@ -60,6 +60,10 @@ HOLD_OLDEST_OPEN = Gauge("llmgw_hold_oldest_open_seconds", "Age of the oldest op
 RETRY_LOSS = Gauge("llmgw_retry_loss_microcredits", "Total booked to retry_loss accounts")
 FLAGGED_POSTINGS = Gauge("llmgw_flagged_postings", "Postings flagged for reconciliation")
 LEDGER_VIOLATIONS = Gauge("llmgw_ledger_violations", "Problems found by the last check_ledger run")
+WEBHOOK_DELIVERIES = Counter("llmgw_webhook_deliveries_total", "Webhook delivery attempts", ["outcome"])
+WEBHOOKS_PENDING = Gauge("llmgw_webhooks_pending", "Webhook events not delivered yet")
+WEBHOOK_OLDEST_PENDING = Gauge("llmgw_webhook_oldest_pending_seconds", "Age of the oldest undelivered event (0 if none)")
+WEBHOOKS_DEAD = Gauge("llmgw_webhooks_dead", "Webhook events given up on")
 
 
 def serve(port: int, addr: str = "0.0.0.0") -> None:
