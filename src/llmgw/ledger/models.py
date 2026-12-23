@@ -31,6 +31,7 @@ class PostingKind(StrEnum):
     RELEASE = "release"
     EXPIRE = "expire"
     RETRY_LOSS = "retry_loss"
+    CORRECTION = "correction"
 
 
 class HoldState(StrEnum):

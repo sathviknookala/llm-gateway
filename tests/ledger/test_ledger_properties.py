@@ -36,7 +36,7 @@ from llmgw.ledger.errors import IdempotencyConflict, InsufficientCredits, Invali
 N_TEAMS = 3
 INITIAL_POOL = 20_000
 INITIAL_GRANT = 1_000
-TRUNCATE = "TRUNCATE sched_clock, team_sched, api_keys, job_attempts, jobs, holds, entries, postings, balances, accounts, teams, orgs RESTART IDENTITY CASCADE"
+TRUNCATE = "TRUNCATE reconciliation_lines, reconciliations, webhook_outbox, team_webhooks, provider_calls, sched_clock, team_sched, api_keys, job_attempts, jobs, holds, entries, postings, balances, accounts, teams, orgs RESTART IDENTITY CASCADE"
 
 
 @dataclass

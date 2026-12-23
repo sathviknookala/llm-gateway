@@ -15,7 +15,11 @@ from prometheus_client import REGISTRY
 from testcontainers.community.redis import RedisContainer
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "db" / "migrations"
-TABLES = ("sched_clock", "team_sched", "api_keys", "job_attempts", "jobs", "holds", "entries", "postings", "balances", "accounts", "teams", "orgs")
+TABLES = (
+    "reconciliation_lines", "reconciliations", "webhook_outbox", "team_webhooks", "provider_calls",
+    "sched_clock", "team_sched", "api_keys", "job_attempts", "jobs", "holds", "entries", "postings",
+    "balances", "accounts", "teams", "orgs",
+)
 _VERSIONED = re.compile(r"^V(\d+)__.+\.sql$")
 
 
