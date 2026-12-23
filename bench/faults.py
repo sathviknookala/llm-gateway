@@ -29,6 +29,10 @@ Then traffic stops, faults heal, and once nothing is held or running it checks:
     must have released (provider unreachable, provider 429, passthrough 4xx)
   - settled ≤ 200s + upstream_timeout + upstream_error + aborted + errored
 
+It also states, without asserting, how far the books drifted from the mock's own
+bill: its usage export for the run, at our prices, against what was booked, with
+the recorded calls by state.
+
 Exit 1 on any failed check. Writes bench/results/<UTC time>-faults.md.
 """
 
@@ -211,6 +215,18 @@ async def fault_loop(rng: random.Random, stop: asyncio.Event, t: Tally) -> None:
             await asyncio.sleep(rng.uniform(5, 12))
 
 
+async def billed(start: datetime, end: datetime) -> int:
+    """The mock's usage export over the hours touching [start, end], at our price. It isn't published on the host."""
+    since, until = int(start.timestamp()) // 3600 * 3600, int(end.timestamp()) // 3600 * 3600 + 3600
+    url = ("http://127.0.0.1:8100/v1/organization/usage/completions"
+           f"?start_time={since}&end_time={until}&bucket_width=1h&group_by=model&limit=168")
+    raw = await asyncio.to_thread(
+        compose, "exec", "-T", "mock-provider", "python", "-c",
+        f"import urllib.request; print(urllib.request.urlopen({url!r}).read().decode())")
+    return sum(cost(PRICE, r["input_tokens"], r["output_tokens"])
+               for bucket in json.loads(raw)["data"] for r in bucket["results"])
+
+
 async def wait_ready(port: int, timeout: float = 120) -> None:
     async with httpx.AsyncClient(timeout=2) as c:
         deadline = time.monotonic() + timeout
@@ -258,6 +274,7 @@ async def main() -> int:
 
     conn = await asyncpg.connect(DB)
     window_start = await conn.fetchval("SELECT now()")
+    billed_before = await billed(window_start, window_start)
     t = Tally()
     stop = asyncio.Event()
     async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{args.port}",
@@ -334,7 +351,14 @@ async def main() -> int:
         " WHERE a.kind = 'retry_loss'")
     flagged = await conn.fetchval(
         "SELECT count(*) FROM postings WHERE flagged AND created_at BETWEEN $1 AND $2", window_start, window_end)
+    calls = await conn.fetch(
+        "SELECT state::text, count(*) AS n, sum(booked)::bigint AS booked,"
+        " coalesce(sum(prompt_tokens * price_input + completion_tokens * price_output), 0)::bigint AS counted"
+        " FROM provider_calls WHERE sent_at BETWEEN $1 AND $2 GROUP BY state ORDER BY state", window_start, window_end)
     await conn.close()
+    bill = await billed(window_start, window_end) - billed_before
+    booked = sum(r["booked"] for r in calls)
+    call_rows = "\n".join(f"| {r['state']} | {r['n']} | {r['booked']} | {r['counted']} |" for r in calls)
 
     def table(c: Counter | dict) -> str:
         return "\n".join(f"| {k} | {v} |" for k, v in sorted(c.items())) or "| (none) | 0 |"
@@ -377,6 +401,13 @@ Submissions: {dict(t.job_submits)}
 ## Money
 - Retry loss booked (micro-credits, all runs): {retry_loss}
 - Postings flagged for reconciliation in this run: {flagged}
+
+## Drift from the mock's bill (micro-credits)
+| calls | count | booked | recorded tokens at our price |
+|---|---|---|---|
+{call_rows}
+
+Billed {bill}, booked {booked}: drift {bill - booked:+} ({100 * (bill - booked) / max(1, bill):+.2f}% of the bill).
 
 ## Failed checks
 {chr(10).join(f"- {f}" for f in failures) or "None."}
