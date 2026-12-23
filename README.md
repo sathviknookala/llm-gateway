@@ -2,7 +2,7 @@
 
 LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 
-**Status:** milestones 1–6 implemented: the ledger (schema, API, concurrency tests, a Hypothesis state machine); the synchronous path, an OpenAI-compatible streaming endpoint that holds credits up front and settles exact usage, tested against a deterministic mock provider; Redis rate limits per team and a shared provider budget per model; a sweeper that expires abandoned holds; a Postgres job queue with atomic enqueue, fenced leases, retries, dead letters and retry-loss accounting; a deployable stack (one container image, Docker Compose, Caddy) with Prometheus metrics, alerts, a Grafana dashboard, JSON logs, and a stated load test and fault test ([bench/RESULTS.md](bench/RESULTS.md)); and fair scheduling: weighted fair queuing across teams in tokens, a reserve of the provider budget for interactive calls, AIMD on provider 429s, and a stated comparison of FIFO, round robin and fair queuing. Every load, fault and scheduling number is test traffic against the mock provider.
+**Status:** milestones 1–7 implemented: the ledger (schema, API, concurrency tests, a Hypothesis state machine); the synchronous path, an OpenAI-compatible streaming endpoint that holds credits up front and settles exact usage, tested against a deterministic mock provider; Redis rate limits per team and a shared provider budget per model; a sweeper that expires abandoned holds; a Postgres job queue with atomic enqueue, fenced leases, retries, dead letters and retry-loss accounting; a deployable stack (one container image, Docker Compose, Caddy) with Prometheus metrics, alerts, a Grafana dashboard, JSON logs, and a stated load test and fault test ([bench/RESULTS.md](bench/RESULTS.md)); fair scheduling: weighted fair queuing across teams in tokens, a reserve of the provider budget for interactive calls, AIMD on provider 429s, and a stated comparison of FIFO, round robin and fair queuing; signed webhooks for finished jobs through a transactional outbox; and a reconciler that compares the books with the provider's usage export and can post corrections (tested against the mock's export only, not yet a real provider's). Every load, fault and scheduling number is test traffic against the mock provider.
 
 ## Layout
 
@@ -14,6 +14,8 @@ LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 | `src/llmgw/jobs/` | Job queue operations, fair scheduling (`sched.py`) and the worker |
 | `src/llmgw/ratelimit.py` | Redis token buckets: per-team limits, the shared provider budget, the interactive reserve and AIMD |
 | `src/llmgw/sweeper.py` | Expires holds nobody closed, reclaims lost job leases, dead-letters overdue jobs |
+| `src/llmgw/webhooks.py` | The webhook outbox and its signed, at-least-once delivery (runs in the sweeper process) |
+| `src/llmgw/calls.py`, `reconcile.py` | One record per provider call, and the reconciler that compares them with the provider's usage export |
 | `src/llmgw/pricing.py` | Price table and token estimates |
 | `src/llmgw/mock_provider.py`, `mock_scenario.py` | Deterministic OpenAI-compatible provider with injectable faults and seeded scenario files |
 | `src/llmgw/db.py` | asyncpg pool and transaction helpers |
@@ -21,6 +23,7 @@ LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 | `tests/gateway/` | End-to-end tests against the mock provider on real sockets |
 | `tests/jobs/` | Queue operations, sweeper passes and the worker against Postgres and the mock |
 | `tests/test_ratelimit.py`, `tests/test_sweeper.py` | Limiter against real Redis; sweeper against real Postgres |
+| `tests/test_reconcile.py` | The reconciler against the mock's usage export |
 | `src/llmgw/metrics.py`, `looplag.py`, `stats.py`, `logs.py` | Prometheus metrics, event-loop lag, database gauges and the periodic ledger check, JSON logging |
 | `tests/test_cli.py` | CLI modes as real processes, including SIGTERM mid-stream |
 | `Dockerfile`, `docker-compose.yml`, `ops/` | One image for every mode; the Compose stack with Prometheus, alert rules and Grafana |
@@ -34,8 +37,10 @@ LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
 - Each account's balance row is updated by a trigger in the same transaction as its entries, and a `CHECK` keeps every balance except the `external` funding account at or above zero.
 - A hold's state, closing posting, and settled amount stay consistent (`CHECK`s on `holds`).
 - A job has exactly one hold; a job's lease, result and finish time match its state (`CHECK`s on `jobs`); each attempt is recorded once and backs at most one retry-loss posting.
+- A provider call is recorded once per synchronous hold and once per job attempt; a finished job has at most one webhook event.
+- Reconciliation runs and their lines are append-only, and a line's drift always equals export cost minus what was booked and already corrected.
 
-On top of that, `llmgw.ledger.checks.check_ledger` verifies the whole ledger: balances match their entries, every posting balances, team held balances match open holds, every hold and close posting has its hold row, every retry-loss posting has its job attempt, and every job's hold is open while the job is live and closed the matching way once it finishes.
+On top of that, `llmgw.ledger.checks.check_ledger` verifies the whole ledger: balances match their entries, every posting balances, team held balances match open holds, every hold and close posting has its hold row, every retry-loss posting has its job attempt, every job's hold is open while the job is live and closed the matching way once it finishes, every recorded provider call matches its hold or attempt, and every correction equals the lines that explain it.
 
 ## Running
 
@@ -133,7 +138,7 @@ Workers lease jobs with `FOR UPDATE SKIP LOCKED` and renew the lease with a hear
 | Out of attempts, or past the deadline | `dead` | hold released |
 | Rate limit refused before sending | queued again, attempt given back | nothing |
 
-The team pays only for the attempt that succeeds. Retry losses are posted against the org's `external` account, so they can't fail when the org pool is empty; org spend to reconcile against the provider's bill is provider spend plus retry loss.
+The team pays only for the attempt that succeeds. Retry losses are posted against the org's `external` account, so they can't fail when the org pool is empty; org spend to reconcile against the provider's bill is provider spend plus retry loss (see [Reconciliation](#reconciliation)).
 
 | Setting | Default | |
 |---|---|---|
@@ -154,6 +159,62 @@ Which queued job a worker leases next is set by `LLMGW_SCHED_POLICY`:
 
 Weights are per team (`teams.weight`): `llmgw seed --weights 1,1,3`, or `llmgw set-weight --team-id N --weight W`. A team refused by its own rate limit is skipped until it can fit, so it can't hold up the others. Fair leases take one Postgres advisory lock, so each pick sees the previous one's charge (exact, at a few hundred leases per second); jobs record `started_at`, their first lease.
 
+## Webhooks
+
+A team can have one endpoint, set by an operator. When one of its jobs ends (`succeeded`, `failed` or `dead`), an event is written in the same transaction and delivered from there, so an event is never lost and never sent for a job that didn't end.
+
+```bash
+uv run llmgw set-webhook --team-id 1 --url https://example.com/llmgw   # prints the signing secret, once
+```
+
+Changing the URL keeps the secret; `--rotate-secret` replaces it, `--remove` deletes the webhook, and `--allow-http` permits a plain `http://` URL for local testing. The body names the job and its state; fetch the result with `GET /v1/jobs/{id}`:
+
+```json
+{"type": "job.succeeded", "timestamp": "2026-12-22T10:00:00+00:00", "data": {"job_id": 1, "state": "succeeded"}}
+```
+
+Messages follow [Standard Webhooks](https://www.standardwebhooks.com/), so its libraries can verify them. By hand: `webhook-signature` is `v1,` plus the base64 HMAC-SHA256 of `{webhook-id}.{webhook-timestamp}.{body}`, keyed with the base64-decoded part of the secret after `whsec_`. Reject old timestamps.
+
+Delivery is **at least once**: deduplicate on `webhook-id`, which stays the same across retries. Any 2xx within `LLMGW_WEBHOOK_TIMEOUT_S` counts as delivered; redirects are not followed. Anything else is retried with backoff and jitter, about five hours in all by default, and then the event is marked `dead`. Events can arrive out of order.
+
+| Setting | Default | |
+|---|---|---|
+| `LLMGW_WEBHOOK_TIMEOUT_S`, `LLMGW_WEBHOOK_LEASE_S` | 10, 30 | one attempt's deadline; how long an attempt owns its event (must exceed the timeout plus `LLMGW_SETTLE_TIMEOUT_S`) |
+| `LLMGW_WEBHOOK_MAX_ATTEMPTS` | 15 | attempts before an event is `dead` |
+| `LLMGW_WEBHOOK_RETRY_BASE_S`, `LLMGW_WEBHOOK_RETRY_CAP_S` | 10, 3600 | doubling backoff |
+| `LLMGW_WEBHOOK_CONCURRENCY`, `LLMGW_WEBHOOK_PER_TEAM` | 8, 2 | attempts in flight per sweeper process, and per team, so one slow receiver can't take every slot |
+| `LLMGW_WEBHOOK_POLL_S` | 1 | idle poll interval |
+
+## Reconciliation
+
+The books can differ from what the provider bills: a cut stream is charged on an estimate, a call above its hold is capped, and a call whose process died was never booked. Each provider call is recorded with its model, tokens and price in the same transaction as its ledger write, and the reconciler compares those records with the provider's usage export (OpenAI's `/v1/organization/usage/completions`; the mock serves the same shape), per model and hour, at our own prices.
+
+```bash
+uv run llmgw reconciler --org-id 1            # report on the last 72 whole hours that are old enough
+uv run llmgw reconciler --org-id 1 --apply    # also post corrections
+```
+
+It is a one-shot command meant for a daily cron (in Compose: `docker compose --profile stack run --rm sweeper reconciler --org-id 1`). `--from` and `--to` pick a window of whole UTC hours. It exits 0 when nothing is off or corrections were posted, 1 when a report found drift or a reason `--apply` would refuse, and 2 when it was refused or failed.
+
+`--apply` posts one correction per model between the org's `external` and `provider_spend` accounts. Team balances never change: an export only has totals, so it can't show whose call was misjudged. Each run subtracts earlier corrections, so running it again, over an overlapping window, or after late export data posts only the difference.
+
+It writes nothing and says why if:
+
+- another org made calls in the window (use one org per provider key), or another reconciler is running;
+- a call in the window is still open or was made before calls were recorded (the message gives the earliest usable `--from`);
+- the export has no usage for an hour we have reported calls in (`--allow-missing-hours` overrides), or names a model with no price (`LLMGW_PRICES`, `LLMGW_MODEL_ALIASES`);
+- drift is above `--max-drift-pct` (5) of the booked cost, since an empty export or the wrong key looks just like that (`inf` removes the limit);
+- a negative correction would take `provider_spend` below zero, which can happen when most of the cost was booked to `retry_loss`.
+
+| Setting | Default | |
+|---|---|---|
+| `LLMGW_USAGE_URL`, `LLMGW_USAGE_API_KEY` | the upstream URL, none | where the export is, and its key (OpenAI needs an admin key) |
+| `LLMGW_USAGE_PROJECT_IDS` | all | comma-separated projects to read |
+| `LLMGW_MODEL_ALIASES` | `{}` | JSON, export model name → the name it is priced under |
+| `LLMGW_RECONCILE_LAG_S` | 7200 | how old an hour must be; at least `LLMGW_HOLD_TTL_S` |
+
+Not covered: cached-token discounts (cached tokens are shown, and priced as normal input) and the provider's invoice in dollars. Prices are whole micro-credits per token, so for a cheap real model pick a credit worth less than a dollar: at $0.15 per million input tokens and 1 credit = $0.01, a token costs 15 micro-credits.
+
 ## The sweeper
 
 `uv run llmgw sweeper` runs every `LLMGW_SWEEP_INTERVAL_S` (default 5 s), one row per transaction under `FOR UPDATE SKIP LOCKED`, so rows being worked on are skipped and several sweepers can run at once:
@@ -162,11 +223,13 @@ Weights are per team (`teams.weight`): `llmgw seed --weights 1,1,3`, or `llmgw s
 - reclaims jobs whose lease expired (a worker died), recording the attempt as lost and queueing the job again, or dead-lettering it when it is out of attempts;
 - dead-letters queued jobs past their deadline and releases their holds.
 
+The same process delivers webhooks as a separate task, so a slow receiver doesn't delay any of this.
+
 Ports: gateway `LLMGW_PORT` (8000), mock `LLMGW_MOCK_PORT` (8100), and the gateway's upstream `LLMGW_UPSTREAM_URL` (`http://127.0.0.1:8100`). Settings are in `src/llmgw/config.py`.
 
 ## Running the whole stack
 
-One image runs every mode (`llmgw gateway`, `worker`, `sweeper`, `mock-provider`, `seed`, `check-ledger`). The `stack` profile starts all of it next to Postgres, Redis, Prometheus and Grafana; Flyway applies migrations before any app service starts:
+One image runs every mode (`llmgw gateway`, `worker`, `sweeper`, `reconciler`, `mock-provider`, `seed`, `set-webhook`, `check-ledger`). The `stack` profile starts all of it next to Postgres, Redis, Prometheus and Grafana; Flyway applies migrations before any app service starts:
 
 ```bash
 docker compose --profile stack up -d --build --scale worker=2
@@ -193,11 +256,13 @@ Metrics: the gateway serves `GET /metrics`; the worker and sweeper serve them on
 | `llmgw_hold_closes_total{path,op,flagged}`, `llmgw_hold_close_failures_total` | Holds settled or released (sync, job, sweeper), and closes left to the sweeper |
 | `llmgw_job_attempts_total{outcome}`, `llmgw_job_queue_wait_seconds`, `llmgw_lease_lost_total` | Job attempts, time from ready to leased, lost leases |
 | `llmgw_jobs{state}`, `llmgw_job_oldest_ready_seconds`, `llmgw_holds_open{kind}`, `llmgw_hold_oldest_open_seconds{kind}` | Queue depth and backlog age; open holds and the oldest (set by the sweeper from the database) |
-| `llmgw_retry_loss_microcredits`, `llmgw_flagged_postings` | Money booked to retry loss, postings awaiting reconciliation |
+| `llmgw_retry_loss_microcredits`, `llmgw_flagged_postings` | Money booked to retry loss; postings ever settled on an estimate or capped at the hold (never goes down) |
+| `llmgw_webhook_deliveries_total{outcome}`, `llmgw_webhooks_pending`, `llmgw_webhook_oldest_pending_seconds`, `llmgw_webhooks_dead` | Webhook attempts (`delivered`, `retry`, `dead`, `stale`), and the outbox's backlog and dead events |
+| `llmgw_reconcile_drift_microcredits`, `llmgw_reconcile_export_cost_microcredits`, `llmgw_reconcile_last_run_timestamp_seconds` | The last reconciler run: drift left after corrections, the export's cost, and when |
 | `llmgw_ledger_violations` | Problems found by `check_ledger`, which the sweeper runs every `LLMGW_LEDGER_CHECK_INTERVAL_S` (300 s) |
 | `llmgw_event_loop_lag_seconds` | How late the event loop wakes up, per process |
 
-Alert rules (`ops/prometheus/alerts.yml`, shown in Prometheus; no notifications are wired up): ledger violations, a sync hold open past its TTL, hold close failures, new dead letters, an old job backlog, event-loop lag p99 over 100 ms, and a scrape target down.
+Alert rules (`ops/prometheus/alerts.yml`, shown in Prometheus; no notifications are wired up): ledger violations, a sync hold open past its TTL, hold close failures, new dead letters, an old job backlog, reconciliation drift above 1% of the export, event-loop lag p99 over 100 ms, and a scrape target down.
 
 | Setting | Default | |
 |---|---|---|
@@ -218,5 +283,5 @@ uv run python bench/scenarios.py --scenario bench/scenarios/burst.yaml --time-sc
 ```
 
 - **Load** (k6): the same streaming load straight at the mock and through the gateway, so the difference is what the gateway adds; then job submissions until the queue drains. Ends with `check-ledger`.
-- **Faults**: traffic with mock faults mixed in (cuts, missing usage, provider errors, streams that outlast the upstream timeout), while a seeded schedule SIGKILLs and SIGTERMs the gateway and workers, cuts Redis for 10 s and Postgres for 2 s (toxiproxy, `docker-compose.faults.yml`). Afterwards: `check_ledger` is clean, every job is terminal, every stream read to the end was charged exactly its reported usage (or its close was lost to a crash and the hold expired, which is counted), and refused requests placed no hold.
+- **Faults**: traffic with mock faults mixed in (cuts, missing usage, provider errors, streams that outlast the upstream timeout), while a seeded schedule SIGKILLs and SIGTERMs the gateway and workers, cuts Redis for 10 s and Postgres for 2 s (toxiproxy, `docker-compose.faults.yml`). Afterwards: `check_ledger` is clean, every job is terminal, every stream read to the end was charged exactly its reported usage (or its close was lost to a crash and the hold expired, which is counted), and refused requests placed no hold. It also states how far the books are from the mock's own bill.
 - **Scheduling** (`bench/scenarios.py`): a seeded scenario under fifo, rr and wfq (or one `--policy`), each from an empty database in its own Compose project (`bench/docker-compose.sched.yml`). Scenarios: one team bursts while another sends steady jobs; outputs that run far past or short of their estimates; the provider's limit cut mid-run (compare `--aimd-decrease 0.99`, pause only); interactive calls during a batch backlog (compare `--reserve 0`). `--time-scale 4` runs everything four times faster and reports in scenario seconds. Reports Jain's fairness index over tokens ÷ weight, queue waits and completion times per team, interactive latency and refusals by code, goodput against the budget, provider 429s, and `check-ledger`.

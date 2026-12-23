@@ -15,6 +15,7 @@ Not responsible for: ledger rules (`llmgw/ledger`), prices and token estimates (
   - **release**: connect failure, or the provider answered with an error status (429 → 429 with `retry-after`, other 4xx passed through, 5xx → 502). A provider 429 is first fed back to the model's budget (`limiter.provider_429`: AIMD cut, pause until retry-after), shielded, outside any transaction.
   - **settle on usage**: the stream carried a usage block.
   - **settle on a flagged estimate**: anything else once the request was sent (client disconnect, upstream cut, timeout, no usage block). Prompt estimate plus counted output.
+- The provider call's row (`llmgw.calls`) is opened in the hold's transaction and finished in the close's: release → `unbilled`, usage → `reported`, estimate → `estimated`, with `booked` = what the settle charged. A replayed close changes nothing; an expired hold leaves `unknown`.
 
 ## Invariants
 - Token refunds: any failure between a debit and a placed hold (402 or any `place_hold` exception) refunds the whole reservation. After a hold, `_close` refunds `max(0, reserved − used)` after the ledger write, outside its timeout. `used` follows what happened upstream (release → 0, usage block → reported prompt + completion, otherwise prompt estimate + counted output), not whether the ledger write succeeded. No refund unless the acquire actually debited (`_Call.debited`); a failed-open acquire never refunds.

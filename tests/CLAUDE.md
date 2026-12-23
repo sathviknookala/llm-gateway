@@ -23,6 +23,9 @@ Not responsible for: the Flyway check (CI's `migrations` job does that), the loa
 - `ledger/test_concurrency.py` — races via `pool` and `asyncio.gather`.
 - `ledger/test_ledger_properties.py` — Hypothesis `RuleBasedStateMachine` over the ledger API, checked against a Python model of every balance.
 - `test_sweeper.py` — sweeper: expires overdue holds once, skips locked ones, survives a poisoned hold.
+- `test_reconcile.py` — the reconciler against the mock's usage export: exact drift on real traffic, corrections that converge (late data, overlaps, vanished rows, changed aliases and prices), one run at a time, every refusal, paging, gauges.
+- `gateway/test_call_records.py`, `jobs/test_call_records.py` — the `provider_calls` row each exit path leaves.
+- `jobs/test_webhooks.py` — one outbox event per job ending; signing, retries, dead events, timeouts, the per-team cap, fencing and leases against a receiver on uvicorn.
 - `jobs/test_queue.py` — queue operations against Postgres: atomic enqueue, idempotency (sequential and concurrent), FIFO and SKIP LOCKED leases, fencing, finish replays, retries, dead letters, attempt-number reuse.
 - `jobs/test_sched.py` — fair scheduling against Postgres, leases stepped one by one: weights, bursts vs fifo, huge jobs, idle and straggling teams, corrections while leases are in flight, rr, blocked teams, excluded models, a `gather` of leases (each job once, exact start tags), and the worker's correction and team block.
 - `jobs/test_sweeper_jobs.py` — lease reclaim, deadlines, concurrent reclaims, the hold sweeper skipping job holds, lost → fenced.
@@ -36,9 +39,9 @@ Not responsible for: the Flyway check (CI's `migrations` job does that), the loa
 - `gateway/test_metrics.py` — gateway counters per exit path, `/metrics`, `/readyz` (DB down → 503, Redis down → still 200).
 - `jobs/test_worker_metrics.py` — attempts by outcome, queue wait, job hold closes (including only the last retryable attempt releasing), lost leases, failed finishes.
 - `jobs/test_stats.py` — database gauges, sweeper action counters, the periodic ledger check.
-- `test_cli.py` — `seed` (with `--weights`), `set-weight`, `check-ledger`, and SIGTERM mid-stream for the worker (attempt finished, job requeued) and the gateway (hold settled, exit 0, uvicorn logs in JSON), as real `python -m llmgw` processes.
+- `test_cli.py` — `seed` (with `--weights`), `set-weight`, `check-ledger`, `set-webhook`, reconciler exit codes, a hung webhook receiver not delaying hold expiry, and SIGTERM mid-stream for the worker (attempt finished, job requeued) and the gateway (hold settled, exit 0, uvicorn logs in JSON), as real `python -m llmgw` processes.
 - `test_ratelimit.py` — limiter against real Redis with explicit `now_ms`: refill, the configurable window, all-or-nothing, wait, refunds, script flush, fail-open; the interactive reserve (floor, borrowing, oversized for batch); AIMD (cuts, cooldown, floor, linear recovery, pauses, waits that cover recovery).
-- `test_mock_provider.py` — the mock's own TPM/RPM limits and per-key attempt scripts; seeded scenarios (`llmgw.mock_scenario`: lengths per body, distributions, per-attempt faults, the limit window, bad files), events on an injected clock, `/mock/config` and `/mock/stats`.
+- `test_mock_provider.py` — the mock's own TPM/RPM limits and per-key attempt scripts; seeded scenarios (`llmgw.mock_scenario`: lengths per body, distributions, per-attempt faults, the limit window, bad files), events on an injected clock, `/mock/config` and `/mock/stats`; the usage export.
 - `gateway/test_rate_limits.py` — rate limits end to end: 429s before the hold, refunds after the close, shared provider budget, fail-open, zero provider 429s under a lower gateway budget, a job that only fits the interactive reserve refused at enqueue, a provider 429 pausing the model.
 - `gateway/test_chat_completions.py` — `/v1/chat/completions` end to end: usage settle, release on provider errors, flagged estimates on cut-offs and disconnects, cancellation of the request task, mixed concurrent traffic.
 - `gateway/conftest.py` — `mock` (mock provider on a real uvicorn server, `mock.state` records what it saw), `funded` (org, team A granted 1,000,000, API key), `env` (gateway on uvicorn plus an authenticated httpx client), and `gateway_env(...)` for settings overrides.
@@ -62,5 +65,6 @@ Not responsible for: the Flyway check (CI's `migrations` job does that), the loa
 - Metric tests assert deltas (read, act, read): counters outlive tests. Gauges set by `stats.collect` are absolute, so a test that needs to see a fresh `collect` first sets a sentinel value.
 - `test_cli.py` children write output to a file, not a pipe, and are killed in `finally`. They reach the in-test mock provider over 127.0.0.1.
 - In-process uvicorn servers (gateway tests) reconfigure the `uvicorn.*` loggers, so `test_logs.py` uses its own logger name.
+- `test_reconcile.py` happens in one fixed past hour: the mock's `wall` is pinned there and `pin` moves `sent_at`, `finished_at`, `holds.created_at` and `job_attempts.finished_at`, so nothing depends on the time of day.
 - Pause tests use the mock's `retry_after: 30`, since the gateway and worker read Redis TIME; never race a 1 s retry-after.
 - Limiter tests pass `now_ms` so refill is deterministic; gateway tests use limits whose refill over a test (e.g. TPM 600 → 10 tokens/s) is far below one request.
