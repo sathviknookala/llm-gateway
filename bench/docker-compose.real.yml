@@ -1,0 +1,40 @@
+# Real-provider run overlay, driven by bench/real_provider.py, which sets every
+# LLMGW_REAL_* variable. Its own Compose projects, so its volumes are separate from
+# the dev stack's; the books must outlive the run until they are reconciled.
+# Ports are ephemeral and on 127.0.0.1 only: a team key here spends real money.
+#
+# Never print `docker compose config` or `docker inspect` output for this overlay:
+# both expand the key file.
+
+x-real-env: &real-env
+  LLMGW_UPSTREAM_URL: ${LLMGW_REAL_UPSTREAM_URL:-http://mock-provider:8100}
+  # 1 credit = $0.05, so gpt-4o-mini's $0.15 / $0.60 per 1M tokens are whole micro-credits.
+  LLMGW_PRICES: '{"gpt-4o-mini":{"input":3,"output":12}}'
+  LLMGW_HOLD_TTL_S: ${LLMGW_REAL_HOLD_TTL_S:-40}
+  LLMGW_UPSTREAM_TIMEOUT_S: ${LLMGW_REAL_UPSTREAM_TIMEOUT_S:-20}
+  LLMGW_JOB_MAX_ATTEMPTS: "2"
+  LLMGW_SWEEP_INTERVAL_S: "2"
+
+services:
+  postgres:
+    ports: !override ["127.0.0.1::5432"]
+
+  redis:
+    ports: !reset []
+
+  mock-provider:
+    ports: ["127.0.0.1::8100"]
+
+  gateway:
+    environment: *real-env
+    env_file: &key-file
+      - path: ${LLMGW_REAL_KEY_FILE:-./no-key-file}
+        required: false
+    ports: !override ["127.0.0.1::8000"]
+
+  worker:
+    environment: *real-env
+    env_file: *key-file
+
+  sweeper:
+    environment: *real-env
