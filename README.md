@@ -274,14 +274,19 @@ Alert rules (`ops/prometheus/alerts.yml`, shown in Prometheus; no notifications 
 
 ## Load, fault and scheduling tests
 
-All three run against the local Compose stack, bring it up themselves, and write raw output to `bench/results/` (gitignored). Stated numbers, with methodology, are in [bench/RESULTS.md](bench/RESULTS.md).
+The first three run against the local Compose stack, bring it up themselves, and write raw output to `bench/results/` (gitignored). Stated numbers, with methodology, are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ```bash
 uv run python bench/run_load.py --rate 500 --job-rate 200 --duration 60s
 uv run python bench/faults.py --seed 42 --duration 300
 uv run python bench/scenarios.py --scenario bench/scenarios/burst.yaml --time-scale 4   # fifo, rr and wfq
+uv run python bench/real_provider.py run --target mock --phase A   # rehearsal; without --target it calls OpenAI
 ```
 
 - **Load** (k6): the same streaming load straight at the mock and through the gateway, so the difference is what the gateway adds; then job submissions until the queue drains. Ends with `check-ledger`.
 - **Faults**: traffic with mock faults mixed in (cuts, missing usage, provider errors, streams that outlast the upstream timeout), while a seeded schedule SIGKILLs and SIGTERMs the gateway and workers, cuts Redis for 10 s and Postgres for 2 s (toxiproxy, `docker-compose.faults.yml`). Afterwards: `check_ledger` is clean, every job is terminal, every stream read to the end was charged exactly its reported usage (or its close was lost to a crash and the hold expired, which is counted), and refused requests placed no hold. It also states how far the books are from the mock's own bill.
 - **Scheduling** (`bench/scenarios.py`): a seeded scenario under fifo, rr and wfq (or one `--policy`), each from an empty database in its own Compose project (`bench/docker-compose.sched.yml`). Scenarios: one team bursts while another sends steady jobs; outputs that run far past or short of their estimates; the provider's limit cut mid-run (compare `--aimd-decrease 0.99`, pause only); interactive calls during a batch backlog (compare `--reserve 0`). `--time-scale 4` runs everything four times faster and reports in scenario seconds. Reports Jain's fairness index over tokens ÷ weight, queue waits and completion times per team, interactive latency and refusals by code, goodput against the budget, provider 429s, and `check-ledger`.
+- **Real provider** (`bench/real_provider.py`): about 380 short `gpt-4o-mini` calls through the gateway, then the books against OpenAI's usage export. **Not run against OpenAI yet**, only rehearsed against the mock. Phases, each in its own UTC hour because the export is an hourly total: calls that finish (A), streams the client drops (B), the gateway killed mid-stream (C), the worker killed mid-job (D). It refuses to start when the worst case of all runs together is above `--max-usd` (default 1), and stops on the first unexpected provider error or the third 429.
+  - Use an OpenAI project with no other traffic. Put `LLMGW_UPSTREAM_API_KEY` in `~/.config/llmgw/openai.env`, and `LLMGW_USAGE_API_KEY` (an organization admin key) and `LLMGW_USAGE_PROJECT_IDS` in `~/.config/llmgw/openai-admin.env`, both mode 600. The admin key never reaches a container.
+  - Order: `run --phase smoke`, `export --phase smoke` and `export --phase smoke --check-filter`; then `run` for A to D; `watch` until the export stops changing; `report` and `reconcile` for each phase. The reconciler accepts an hour once it ended two hours ago.
+  - The mock bills a cut stream up to the cut, so a rehearsal says nothing about what OpenAI bills for one.

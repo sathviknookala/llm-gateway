@@ -9,7 +9,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - Local DB with migrations: `docker compose up -d postgres && docker compose run --rm flyway`; Redis: `docker compose up -d redis`
 - Run locally: `uv run llmgw mock-provider` (port 8100), then `uv run llmgw gateway` (port 8000), `uv run llmgw worker` and `uv run llmgw sweeper`. Rate limits are on only when `LLMGW_REDIS_URL` is set. `uv run llmgw seed --teams N [--weights 1,1,3]` creates a funded org and teams and prints their keys; `uv run llmgw set-weight --team-id N --weight W`; `uv run llmgw create-key --team-id N` adds a key; `uv run llmgw set-webhook --team-id N --url https://…` prints the signing secret once; `uv run llmgw reconciler --org-id N [--from T --to T] [--apply]` compares the books with the usage export (exit 0 clean or applied, 1 drift, 2 refused); `uv run llmgw check-ledger` exits 1 on any inconsistency
 - Whole stack in Docker: `docker compose --profile stack up -d --build` (gateway on `LLMGW_GATEWAY_PORT`, default 8000; Prometheus 127.0.0.1:9090, Grafana 127.0.0.1:3000)
-- Load test: `uv run python bench/run_load.py --rate 500 --duration 60s`; fault test: `uv run python bench/faults.py --seed 42 --duration 300`; scheduling experiment: `uv run python bench/scenarios.py --scenario bench/scenarios/burst.yaml [--policy wfq] [--reserve 0] [--aimd-decrease 0.99] [--time-scale 4]` (its own Compose project `llmgw-sched`, torn down with its volumes after each policy). All bring the stack up themselves, write `bench/results/` (gitignored), and are not part of CI
+- Load test: `uv run python bench/run_load.py --rate 500 --duration 60s`; fault test: `uv run python bench/faults.py --seed 42 --duration 300`; scheduling experiment: `uv run python bench/scenarios.py --scenario bench/scenarios/burst.yaml [--policy wfq] [--reserve 0] [--aimd-decrease 0.99] [--time-scale 4]` (its own Compose project `llmgw-sched`, torn down with its volumes after each policy). `uv run python bench/real_provider.py run --phase smoke` (then A–D, one per UTC hour) spends real money at OpenAI and needs key files; `--target mock` rehearses it. All bring the stack up themselves, write `bench/results/` (gitignored), and are not part of CI
 - Definition of done: `uv run pytest` passes, migrations still pass Flyway `migrate validate` (CI `migrations` job), and the CI `image` job's checks pass (image builds; Compose files and overlays resolve; only Caddy is public in the deploy overlay)
 - Milestone work (plan, adversarial review, build, docs sweep): use the `/milestone` skill in `.claude/skills/milestone/`
 
@@ -35,7 +35,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - `Dockerfile`, `docker-compose.yml` — one image for every mode; the `stack` profile runs the app with Prometheus and Grafana
 - `ops/` — Prometheus scrape config and alert rules, Grafana provisioning and dashboard
 - `deploy/` — single-VM overlay (Caddy for TLS, no public database ports), `deploy.sh`, setup notes
-- `bench/` — k6 load test and its runner, the fault harness (`faults.py`, with `docker-compose.faults.yml` and toxiproxy), the scheduling experiment (`scenarios.py`, `scenarios/*.yaml`, `docker-compose.sched.yml`), stated results in `bench/RESULTS.md`
+- `bench/` — k6 load test and its runner, the fault harness (`faults.py`, with `docker-compose.faults.yml` and toxiproxy), the scheduling experiment (`scenarios.py`, `scenarios/*.yaml`, `docker-compose.sched.yml`), the real-provider run (`real_provider.py`, `docker-compose.real.yml`: not run against OpenAI yet), stated results in `bench/RESULTS.md`
 - `tests/` — `conftest.py` applies migrations with plain asyncpg (no Flyway) and truncates tables per test (see its CLAUDE.md)
 
 ## Hard rules
@@ -63,6 +63,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - A job becomes terminal only in `queue.complete` and `queue._finish`; both write the webhook event. Keep it that way.
 - Reconciliation's residual price is read back from the last applied line, so a price change doesn't look like drift. `date_trunc('hour', …, 'UTC')` everywhere: hours are UTC.
 - `Settings` defaults `sched_policy="wfq"`, so worker tests lease through `sched` unless they pass `sched_policy=`. Fair leases serialize on one advisory lock.
+- `bench/real_provider.py`: the usage export is a total per model and hour, so each phase owns a UTC hour. Never print `docker compose config` or `docker inspect` output for its overlay; both show the API key.
 - Metrics live on prometheus_client's process-global registry: tests assert deltas with `metric()` from `tests/conftest.py`, never absolute counter values.
 - Call `logs.configure` only from CLI modes, and start uvicorn with `log_config=None`, or uvicorn's dictConfig replaces our handler.
 - uvicorn re-raises SIGTERM after shutting down; `__main__` installs a `sys.exit(0)` handler first so the gateway exits 0.

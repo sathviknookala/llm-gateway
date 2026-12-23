@@ -32,6 +32,7 @@ jobs:
           docker compose --profile stack --profile bench config -q
           docker compose -f docker-compose.yml -f docker-compose.faults.yml --profile stack config -q
           docker compose -p llmgw-sched -f docker-compose.yml -f bench/docker-compose.sched.yml --profile stack config -q
+          docker compose -p llmgw-real -f docker-compose.yml -f bench/docker-compose.real.yml --profile stack config -q
       - name: Deploy overlay publishes nothing but Caddy
         run: |
           docker compose -f docker-compose.yml -f deploy/docker-compose.deploy.yml --profile stack config --format json \
