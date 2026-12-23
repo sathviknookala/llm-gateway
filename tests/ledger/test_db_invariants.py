@@ -303,3 +303,152 @@ async def test_one_row_per_attempt_and_posting(conn, accts):
     # Only retryable and fenced attempts carry a retry-loss posting.
     with pytest.raises(asyncpg.CheckViolationError):
         await conn.execute(insert, job_id, 3, "succeeded", pid)
+
+
+HOUR = datetime(2026, 1, 1, 10, tzinfo=UTC)
+
+
+async def _insert(conn, table: str, fields: dict) -> asyncpg.Record:
+    names = ", ".join(fields)
+    params = ", ".join(f"${i}" for i in range(1, len(fields) + 1))
+    return await conn.fetchrow(f"INSERT INTO {table} ({names}) VALUES ({params}) RETURNING *", *fields.values())
+
+
+async def _call(conn, accts, hold_id: int, **cols) -> asyncpg.Record:
+    return await _insert(conn, "provider_calls", {
+        "org_id": accts.org_id, "team_id": accts.team_id, "hold_id": hold_id, "model": "m",
+        "price_input": 1, "price_output": 4, "state": "open", "sent_at": HOUR, **cols,
+    })
+
+
+REPORTED = {"state": "reported", "prompt_tokens": 3, "completion_tokens": 2, "finished_at": HOUR}
+
+
+@pytest.mark.parametrize(
+    ("cols", "constraint"),
+    [
+        ({"job_id": 1}, "call_job_and_attempt"),
+        ({"finished_at": HOUR}, "call_finished_at"),
+        ({**REPORTED, "finished_at": None}, "call_finished_at"),
+        ({**REPORTED, "prompt_tokens": None}, "call_tokens"),
+        ({**REPORTED, "completion_tokens": None}, "call_tokens"),
+        ({"state": "unbilled", "finished_at": HOUR, "prompt_tokens": 1, "completion_tokens": 1}, "call_tokens"),
+        ({"price_input": None, "price_output": None}, "call_price"),
+        ({"price_output": None}, "call_price"),
+        ({"state": "unknown", "finished_at": HOUR, "booked": 5}, "call_booked"),
+        ({**REPORTED, "booked": -1}, "provider_calls_booked_check"),
+    ],
+)
+async def test_provider_call_checks(conn, accts, cols, constraint):
+    hold_id, _ = await _open_hold(conn, accts)
+    with pytest.raises(asyncpg.CheckViolationError) as exc:
+        await _call(conn, accts, hold_id, **cols)
+    assert exc.value.constraint_name == constraint
+
+
+async def test_one_call_per_sync_hold_and_per_attempt(conn, accts):
+    job_id = await _job(conn, accts)
+    hold_id = await conn.fetchval("SELECT hold_id FROM jobs WHERE id = $1", job_id)
+    await _call(conn, accts, hold_id)
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _call(conn, accts, hold_id)
+
+    attempt = {"job_id": job_id, "attempt": 1}
+    with pytest.raises(asyncpg.ForeignKeyViolationError):
+        await _call(conn, accts, hold_id, **REPORTED, **attempt)
+    await conn.execute("INSERT INTO job_attempts (job_id, attempt, outcome) VALUES ($1, 1, 'lost')", job_id)
+    with pytest.raises(asyncpg.CheckViolationError, match="call_open_is_sync"):
+        await _call(conn, accts, hold_id, **attempt)
+    await _call(conn, accts, hold_id, **REPORTED, **attempt)
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _call(conn, accts, hold_id, **REPORTED, **attempt)
+
+
+async def test_unknown_call_may_have_no_price(conn, accts):
+    hold_id, _ = await _open_hold(conn, accts)
+    row = await _call(
+        conn, accts, hold_id, state="unknown", finished_at=HOUR, price_input=None, price_output=None
+    )
+    assert row["booked"] == 0
+
+
+async def test_one_webhook_event_per_job(conn, accts):
+    job_id = await _job(conn, accts)
+    event = {"team_id": accts.team_id, "job_id": job_id, "type": "job.dead", "body": "{}"}
+    first = await _insert(conn, "webhook_outbox", event)
+    assert first["state"] == "pending" and first["event_id"] is not None
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _insert(conn, "webhook_outbox", event)
+    for sql, constraint in (
+        ("state = 'delivered'", "webhook_finished_at"),
+        ("finished_at = now()", "webhook_finished_at"),
+        ("state = 'dead', finished_at = now(), locked_until = now()", "webhook_lease"),
+    ):
+        with pytest.raises(asyncpg.CheckViolationError, match=constraint):
+            await conn.execute(f"UPDATE webhook_outbox SET {sql}")
+
+
+async def test_one_webhook_per_team(conn, accts):
+    hook = {"team_id": accts.team_id, "url": "https://example.com", "secret": "s"}
+    await _insert(conn, "team_webhooks", hook)
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _insert(conn, "team_webhooks", hook)
+
+
+async def _run(conn, accts, **cols) -> int:
+    row = await _insert(conn, "reconciliations", {
+        "org_id": accts.org_id, "window_from": HOUR, "window_to": HOUR + timedelta(hours=1), "applied": True, **cols,
+    })
+    return row["id"]
+
+
+def _line(run_id: int, **cols) -> dict:
+    return {
+        "run_id": run_id, "model": "m", "hour": HOUR, "export_requests": 1, "export_input": 10, "export_output": 0,
+        "export_cached": 0, "export_cost": 10, "calls": 1, "calls_estimated": 0, "calls_unknown": 0, "booked": 7,
+        "prior_corrections": 1, "price_input": 1, "price_output": 4, "drift": 2, "correction": 2, **cols,
+    }
+
+
+@pytest.mark.parametrize(
+    "cols",
+    [
+        {"window_to": HOUR},
+        {"window_from": HOUR - timedelta(minutes=30)},
+        {"window_to": HOUR + timedelta(hours=1, microseconds=1)},
+    ],
+)
+async def test_reconciliation_window_is_whole_hours(conn, accts, cols):
+    with pytest.raises(asyncpg.CheckViolationError, match="reconciliation_window"):
+        await _run(conn, accts, **cols)
+
+
+async def test_reconciliation_line_checks(conn, accts):
+    run_id = await _run(conn, accts)
+    pid = await post(conn, accts.org_id, "correction", "c", [(accts.external, -2), (accts.provider_spend, 2)])
+    for cols, constraint in (
+        ({"drift": 3, "correction": 3}, "line_drift"),
+        ({"correction": 1}, "line_correction"),
+        ({"correction": 0, "posting_id": pid}, "line_posting"),
+        ({"hour": HOUR + timedelta(minutes=1)}, "reconciliation_lines_hour_check"),
+    ):
+        with pytest.raises(asyncpg.CheckViolationError, match=constraint):
+            await _insert(conn, "reconciliation_lines", _line(run_id, **cols))
+    await _insert(conn, "reconciliation_lines", _line(run_id, posting_id=pid))
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _insert(conn, "reconciliation_lines", _line(run_id))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE reconciliations SET applied = false",
+        "DELETE FROM reconciliations",
+        "UPDATE reconciliation_lines SET correction = 0",
+        "DELETE FROM reconciliation_lines",
+    ],
+)
+async def test_reconciliations_are_append_only(conn, accts, sql):
+    await _insert(conn, "reconciliation_lines", _line(await _run(conn, accts)))
+    with pytest.raises(asyncpg.RestrictViolationError, match="append-only"):
+        await conn.execute(sql)
