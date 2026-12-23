@@ -59,7 +59,7 @@ async def finish_sync(conn: asyncpg.Connection, *, hold_id: int, report: CallRep
     await conn.execute(
         """
         UPDATE provider_calls
-           SET state = $2::call_state, prompt_tokens = $3, completion_tokens = $4, booked = $5, finished_at = now()
+           SET state = $2::text::call_state, prompt_tokens = $3, completion_tokens = $4, booked = $5, finished_at = now()
          WHERE hold_id = $1 AND job_id IS NULL AND state = 'open'
         """,
         hold_id, str(report.state), report.prompt_tokens, report.completion_tokens, booked,
@@ -93,7 +93,7 @@ async def record_attempt(
         """
         INSERT INTO provider_calls (org_id, team_id, hold_id, job_id, attempt, model, price_input, price_output,
                                     state, prompt_tokens, completion_tokens, booked, sent_at, finished_at)
-        SELECT org_id, id, $2, $3, $4, $5, $6, $7, $8::call_state, $9, $10, $11, coalesce($12, now()), now()
+        SELECT org_id, id, $2, $3, $4, $5, $6, $7, $8::text::call_state, $9, $10, $11, coalesce($12, now()), now()
           FROM teams WHERE id = $1
         ON CONFLICT (job_id, attempt) DO UPDATE
            SET price_input = EXCLUDED.price_input, price_output = EXCLUDED.price_output, state = EXCLUDED.state,

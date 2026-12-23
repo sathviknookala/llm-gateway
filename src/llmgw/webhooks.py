@@ -159,7 +159,7 @@ async def finish(
     return await conn.fetchval(
         """
         UPDATE webhook_outbox
-           SET state = $3::webhook_state, locked_until = NULL, last_error = $4,
+           SET state = $3::text::webhook_state, locked_until = NULL, last_error = $4,
                next_attempt_at = CASE WHEN $3 = 'pending' THEN now() + make_interval(secs => $5) ELSE next_attempt_at END,
                finished_at = CASE WHEN $3 = 'pending' THEN NULL ELSE now() END
          WHERE id = $1 AND lease_token = $2 AND state = 'pending'
