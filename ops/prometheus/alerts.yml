@@ -36,6 +36,13 @@ groups:
         annotations:
           summary: the oldest ready job has waited {{ $value | humanizeDuration }}
 
+      - alert: ReconciliationDrift
+        # Last reconciler run, after any corrections it posted. No data until the first run.
+        expr: llmgw_reconcile_drift_microcredits > 0.01 * llmgw_reconcile_export_cost_microcredits
+        labels: {severity: warn}
+        annotations:
+          summary: the books are {{ $value }} micro-credits away from the provider's usage export
+
       - alert: EventLoopLag
         expr: histogram_quantile(0.99, sum by (job, instance, le) (rate(llmgw_event_loop_lag_seconds_bucket[5m]))) > 0.1
         for: 5m
