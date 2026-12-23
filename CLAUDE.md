@@ -1,6 +1,6 @@
 # llmgw
 LLM gateway with a double-entry credit ledger and a Postgres-backed job queue.
-Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis rate limits and the shared provider budget, plus the hold-expiry sweeper), 4 (job queue: atomic enqueue, fenced leases, retries, dead letters, retry-loss postings), 5 (container image, Compose stack and single-VM deploy, Prometheus metrics and JSON logs, a stated load test and fault test), 6 (weighted fair queuing across teams, the interactive reserve, AIMD on provider 429s, seeded mock scenarios and a stated fifo/rr/wfq comparison) and 7 (webhooks through an outbox, and the reconciler with corrections, against the mock's usage export only: no real provider yet) are done.
+Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis rate limits and the shared provider budget, plus the hold-expiry sweeper), 4 (job queue: atomic enqueue, fenced leases, retries, dead letters, retry-loss postings), 5 (container image, Compose stack and single-VM deploy, Prometheus metrics and JSON logs, a stated load test and fault test), 6 (weighted fair queuing across teams, the interactive reserve, AIMD on provider 429s, seeded mock scenarios and a stated fifo/rr/wfq comparison) and 7 (webhooks through an outbox, and the reconciler with corrections, tested against the mock's usage export and run once against OpenAI's) are done.
 
 ## Commands
 - Install: `uv sync`
@@ -35,7 +35,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - `Dockerfile`, `docker-compose.yml` — one image for every mode; the `stack` profile runs the app with Prometheus and Grafana
 - `ops/` — Prometheus scrape config and alert rules, Grafana provisioning and dashboard
 - `deploy/` — single-VM overlay (Caddy for TLS, no public database ports), `deploy.sh`, setup notes
-- `bench/` — k6 load test and its runner, the fault harness (`faults.py`, with `docker-compose.faults.yml` and toxiproxy), the scheduling experiment (`scenarios.py`, `scenarios/*.yaml`, `docker-compose.sched.yml`), the real-provider run (`real_provider.py`, `docker-compose.real.yml`: not run against OpenAI yet), stated results in `bench/RESULTS.md`
+- `bench/` — k6 load test and its runner, the fault harness (`faults.py`, with `docker-compose.faults.yml` and toxiproxy), the scheduling experiment (`scenarios.py`, `scenarios/*.yaml`, `docker-compose.sched.yml`), the real-provider run (`real_provider.py`, `docker-compose.real.yml`: run against OpenAI on 2026-12-23), stated results in `bench/RESULTS.md`
 - `tests/` — `conftest.py` applies migrations with plain asyncpg (no Flyway) and truncates tables per test (see its CLAUDE.md)
 
 ## Hard rules

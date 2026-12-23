@@ -1,8 +1,8 @@
 # Stated results
 
-All numbers here are **test traffic against the mock provider** on one machine, not a real provider and not real users. They measure the gateway's own cost, its behaviour under faults, and how it shares a limited budget. In the load runs provider latency is taken out by design (the mock replies in about a millisecond); the scheduling runs simulate it.
+All numbers here are **test traffic** on one machine, not real users. The load, fault and scheduling runs use the **mock provider**; only the [last section](#real-provider-2026-12-23) calls OpenAI. The mock runs measure the gateway's own cost, its behaviour under faults, and how it shares a limited budget. In the load runs provider latency is taken out by design (the mock replies in about a millisecond); the scheduling runs simulate it.
 
-Reproduce with `uv run python bench/run_load.py`, `uv run python bench/faults.py` and `uv run python bench/scenarios.py` (see the README). Raw output lands in `bench/results/` (gitignored).
+Reproduce with `uv run python bench/run_load.py`, `uv run python bench/faults.py`, `uv run python bench/scenarios.py` and `uv run python bench/real_provider.py` (see the README). Raw output lands in `bench/results/` (gitignored).
 
 ## Setup
 
@@ -137,3 +137,26 @@ The reserve removed the refusals, but there were few to remove: interactive call
 The gateway's budget is set to half the provider's limit on purpose. Its token bucket starts full, so in one fixed provider window it can admit up to twice its per-minute budget. Earlier runs with the budget at 90% of the limit drew provider 429s; at 50%, the runs with a steady limit drew none.
 
 **Not covered:** repeated runs or confidence intervals, more than two competing teams, real output-length distributions (these are illustrative), and a real provider.
+
+## Real provider (2026-12-23)
+
+A few hundred short `gpt-4o-mini` calls to OpenAI through the gateway and the job queue, then the reconciler against OpenAI's usage export. It checks the books, not speed or load. 1 credit = $0.05 here, so list prices are 3 and 12 micro-credits per input and output token.
+
+**Every call that finished matched the export token for token: 311 calls, 18,131 input and 78,995 output tokens.** OpenAI's separate cost report shows the same tokens and $0.05011665, which is list price for exactly those calls.
+
+| Phase | What happened | Calls | OpenAI's export, at list price | Books | Drift |
+|---|---|---|---|---|---|
+| Smoke | 2 streams and 1 job | 3 | 7,749 | 7,749 | 0 |
+| A | 200 streams and 100 jobs, read to the end | 300 | 917,040 | 917,040 | 0 |
+| B | client drops 50 streams after 20 chunks | 50 | 0 | 19,518 | **−19,518** |
+| C | gateway SIGKILLed during 20 streams | 20 | 0 | 0 | 0 |
+| D | worker SIGKILLed during 8 jobs, then restarted | 8 killed, 8 retried | 77,544 | 77,544 | 0 |
+
+Micro-credits. Each phase had its own UTC hour, because the export is an hourly total. `check-ledger` was clean after every phase.
+
+- **OpenAI reported no usage for any of the 78 cut or killed calls.** In B and C the clients had already received 1,001 and 411 chunks, so output had been generated. In D the 8 retries appeared in the same hour's export while the 8 killed attempts did not.
+- **So the books overcharge for dropped streams.** The gateway books a cut stream at an estimate (a pessimistic prompt count plus the chunks it saw), and OpenAI billed nothing. That is 1.9% of this run's cost, but the share depends entirely on how many streams are dropped. The mock bills a cut stream up to the cut, so the fault run's 3.8% above does not carry over to OpenAI.
+- **The reconciler found the difference and corrected it.** Its 5% limit refused B, as designed, since the correction reverses everything booked in that hour; it was posted with the limit lifted for that phase, and a second pass found 0.
+- **Reporting delay:** finished calls appeared in the export within minutes. The cut calls were still absent about 14 hours after they ran; OpenAI's documentation gives no upper bound that we found.
+
+**Not covered:** other models or providers, reasoning or cached tokens, streams cut late in a long reply, volume beyond a few hundred calls, and the invoice itself.
