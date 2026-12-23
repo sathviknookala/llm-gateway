@@ -1,5 +1,6 @@
 """Settings read from the environment."""
 
+import json
 import os
 import socket
 from dataclasses import dataclass, field
@@ -62,6 +63,14 @@ class Settings:
     # Attempts in flight for one team, so a slow receiver can't take every slot.
     webhook_per_team: int = 2
     webhook_poll_s: float = 1.0
+    # Reconciler. The usage export is read from usage_url (None: the upstream URL).
+    usage_url: str | None = None
+    usage_api_key: str | None = None
+    usage_project_ids: tuple[str, ...] = ()
+    # Export model name (a dated snapshot, say) -> the name calls are priced under.
+    model_aliases: dict[str, str] = field(default_factory=dict)
+    # How far behind now a window must end, so none of its calls can still be reporting.
+    reconcile_lag_s: float = 7200.0
     # Observability
     log_format: str = "console"
     log_level: str = "info"
@@ -101,6 +110,8 @@ class Settings:
             raise ValueError("webhook settings must be positive")
         if self.webhook_retry_base_s < 0 or self.webhook_retry_cap_s < self.webhook_retry_base_s:
             raise ValueError("webhook_retry_cap_s must be at least webhook_retry_base_s, both non-negative")
+        if self.reconcile_lag_s < self.hold_ttl_s:
+            raise ValueError("reconcile_lag_s must be at least hold_ttl_s")
         if self.webhook_timeout_s + self.settle_timeout_s >= self.webhook_lease_s:
             raise ValueError("webhook_lease_s must exceed webhook_timeout_s + settle_timeout_s")
 
@@ -168,6 +179,11 @@ def load() -> Settings:
         webhook_concurrency=int(env("LLMGW_WEBHOOK_CONCURRENCY", "8")),
         webhook_per_team=int(env("LLMGW_WEBHOOK_PER_TEAM", "2")),
         webhook_poll_s=float(env("LLMGW_WEBHOOK_POLL_S", "1")),
+        usage_url=env("LLMGW_USAGE_URL") or None,
+        usage_api_key=env("LLMGW_USAGE_API_KEY") or None,
+        usage_project_ids=tuple(p.strip() for p in env("LLMGW_USAGE_PROJECT_IDS", "").split(",") if p.strip()),
+        model_aliases=json.loads(env("LLMGW_MODEL_ALIASES") or "{}"),
+        reconcile_lag_s=float(env("LLMGW_RECONCILE_LAG_S", "7200")),
         log_format=env("LLMGW_LOG_FORMAT", "console"),
         log_level=env("LLMGW_LOG_LEVEL", "info"),
         metrics_port=_opt_int(env("LLMGW_METRICS_PORT")),

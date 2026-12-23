@@ -57,6 +57,19 @@ async def collect(pool: asyncpg.Pool) -> None:
             """
         )
 
+        last_run = await conn.fetchrow(
+            """
+            SELECT extract(epoch FROM r.created_at)::float8 AS at, coalesce(sum(m.cost), 0)::bigint AS export_cost,
+                   coalesce(sum(abs(m.left_over)), 0)::bigint AS drift
+              FROM (SELECT id, created_at FROM reconciliations ORDER BY id DESC LIMIT 1) r
+              LEFT JOIN LATERAL (
+                    SELECT sum(export_cost) AS cost, sum(drift - correction) AS left_over
+                      FROM reconciliation_lines WHERE run_id = r.id GROUP BY model
+                   ) m ON true
+             GROUP BY r.created_at
+            """
+        )
+
     for state in JOB_STATES:
         metrics.JOBS.labels(state).set(by_state.get(state, 0))
     metrics.JOB_OLDEST_READY.set(oldest_ready)
@@ -66,6 +79,9 @@ async def collect(pool: asyncpg.Pool) -> None:
         metrics.HOLD_OLDEST_OPEN.labels(kind).set(row["oldest"] if row else 0)
     metrics.RETRY_LOSS.set(retry_loss)
     metrics.FLAGGED_POSTINGS.set(flagged)
+    metrics.RECONCILE_LAST_RUN.set(last_run["at"] if last_run else 0)
+    metrics.RECONCILE_EXPORT_COST.set(last_run["export_cost"] if last_run else 0)
+    metrics.RECONCILE_DRIFT.set(last_run["drift"] if last_run else 0)
     metrics.WEBHOOKS_PENDING.set(webhooks["pending"])
     metrics.WEBHOOKS_DEAD.set(webhooks["dead"])
     metrics.WEBHOOK_OLDEST_PENDING.set(webhooks["oldest"])

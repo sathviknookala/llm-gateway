@@ -85,6 +85,29 @@ async def check_ledger(conn: asyncpg.Connection) -> list[str]:
     ):
         problems.append(f"job {r['id']} is {r['state']} but its hold is {r['hold_state']}")
 
+    # A correction posting is the net of its lines; lines without one net to zero.
+    for r in await conn.fetch(
+        """
+        SELECT p.id, coalesce(e.amount, 0) AS posted, coalesce(l.amount, 0) AS lines
+        FROM postings p
+        LEFT JOIN (SELECT e.posting_id, sum(e.amount) AS amount
+                     FROM entries e JOIN accounts a ON a.id = e.account_id AND a.kind = 'provider_spend'
+                    GROUP BY e.posting_id) e ON e.posting_id = p.id
+        LEFT JOIN (SELECT posting_id, sum(correction) AS amount FROM reconciliation_lines GROUP BY posting_id) l
+               ON l.posting_id = p.id
+        WHERE p.kind = 'correction' AND coalesce(e.amount, 0) <> coalesce(l.amount, 0)
+        """
+    ):
+        problems.append(f"correction posting {r['id']} moved {r['posted']}, but its lines sum to {r['lines']}")
+
+    for r in await conn.fetch(
+        """
+        SELECT run_id, model, sum(correction) AS amount FROM reconciliation_lines
+        WHERE posting_id IS NULL GROUP BY run_id, model HAVING sum(correction) <> 0
+        """
+    ):
+        problems.append(f"reconciliation {r['run_id']}: {r['model']} corrections of {r['amount']} have no posting")
+
     # Every recorded call agrees with what the ledger did about it. Tolerated,
     # because a process from before V6 can leave them during a deploy and nothing
     # would clear them: an open call whose hold expired, and an unknown call whose

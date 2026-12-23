@@ -58,12 +58,19 @@ JOB_OLDEST_READY = Gauge("llmgw_job_oldest_ready_seconds", "Age of the oldest jo
 HOLDS_OPEN = Gauge("llmgw_holds_open", "Open holds", ["kind"])
 HOLD_OLDEST_OPEN = Gauge("llmgw_hold_oldest_open_seconds", "Age of the oldest open hold (0 if none)", ["kind"])
 RETRY_LOSS = Gauge("llmgw_retry_loss_microcredits", "Total booked to retry_loss accounts")
-FLAGGED_POSTINGS = Gauge("llmgw_flagged_postings", "Postings flagged for reconciliation")
+FLAGGED_POSTINGS = Gauge("llmgw_flagged_postings", "Postings ever settled on an estimate or capped at the hold")
 LEDGER_VIOLATIONS = Gauge("llmgw_ledger_violations", "Problems found by the last check_ledger run")
 WEBHOOK_DELIVERIES = Counter("llmgw_webhook_deliveries_total", "Webhook delivery attempts", ["outcome"])
 WEBHOOKS_PENDING = Gauge("llmgw_webhooks_pending", "Webhook events not delivered yet")
 WEBHOOK_OLDEST_PENDING = Gauge("llmgw_webhook_oldest_pending_seconds", "Age of the oldest undelivered event (0 if none)")
 WEBHOOKS_DEAD = Gauge("llmgw_webhooks_dead", "Webhook events given up on")
+RECONCILE_DRIFT = Gauge(
+    "llmgw_reconcile_drift_microcredits", "Last reconciler run: |export cost - books| by model, after corrections"
+)
+RECONCILE_EXPORT_COST = Gauge(
+    "llmgw_reconcile_export_cost_microcredits", "Last reconciler run: the provider's usage at our prices"
+)
+RECONCILE_LAST_RUN = Gauge("llmgw_reconcile_last_run_timestamp_seconds", "When the reconciler last ran (0: never)")
 
 
 def serve(port: int, addr: str = "0.0.0.0") -> None:

@@ -36,6 +36,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rotate-secret", action="store_true", help="set-webhook: replace the signing secret")
     parser.add_argument("--allow-http", action="store_true", help="set-webhook: accept an http:// URL")
     parser.add_argument("--remove", action="store_true", help="set-webhook: delete the team's webhook")
+    parser.add_argument("--org-id", type=int, help="reconciler: the org that owns the provider key")
+    parser.add_argument("--from", dest="start", help="reconciler: first hour, ISO 8601 UTC (default: 72 h before --to)")
+    parser.add_argument("--to", dest="end", help="reconciler: end of the window (default: the last hour past the lag)")
+    parser.add_argument("--apply", action="store_true", help="reconciler: post corrections for the drift found")
+    parser.add_argument("--max-drift-pct", type=float, default=5.0,
+                        help="reconciler: --apply refuses drift above this share of the books (default 5, inf: no limit)")
+    parser.add_argument("--allow-missing-hours", action="store_true",
+                        help="reconciler: --apply even if the export lacks an hour we have usage for")
     args = parser.parse_args(argv)
 
     if args.mode == "gateway":
@@ -142,8 +150,23 @@ def main(argv: list[str] | None = None) -> int:
             asyncio.run(_until_signal(worker.serve(settings)))
         return 0
 
-    print(f"llmgw: mode '{args.mode}' is not implemented yet", file=sys.stderr)
-    return 2
+    from llmgw import config, logs, reconcile
+
+    settings = config.load()
+    logs.configure(settings.log_format, settings.log_level)
+    if args.org_id is None:
+        parser.error("reconciler needs --org-id")
+    try:
+        start, end = reconcile.window(args.start, args.end, lag_s=settings.reconcile_lag_s)
+        report = asyncio.run(reconcile.run(
+            settings, org_id=args.org_id, start=start, end=end, apply=args.apply,
+            max_drift_pct=args.max_drift_pct, allow_missing_hours=args.allow_missing_hours,
+        ))
+    except Exception as e:
+        print(f"llmgw: reconciler: {e or type(e).__name__}", file=sys.stderr)
+        return 2
+    print(report.render())
+    return report.exit_code
 
 
 async def _until_signal(coro: Coroutine[Any, Any, None]) -> None:
