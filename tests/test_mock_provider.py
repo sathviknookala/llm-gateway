@@ -251,3 +251,54 @@ async def test_admin_config_and_stats():
     assert stats["requests"] == 2 and stats["rate_limited"] == 1 and stats["completed"] == 1
     prompt_tokens = mock_provider.count_prompt_tokens(body()["messages"])
     assert stats["tokens_served"] == prompt_tokens + 4
+
+
+# --- usage export ---------------------------------------------------------------
+
+HOUR = 1_767_225_600  # 2026-01-01T00:00:00Z
+EXPORT = "/v1/organization/usage/completions"
+
+
+def usage(**overrides) -> dict:
+    return {"start_time": HOUR, "end_time": HOUR + 3 * 3600, "bucket_width": "1h", "group_by": "model", **overrides}
+
+
+async def test_usage_export_bills_streams_by_hour_and_model_but_not_errors():
+    now = [HOUR + 60.0]
+    app = mock_provider.create_app(wall=lambda: now[0])
+    prompt = mock_provider.count_prompt_tokens(body()["messages"])
+
+    async def send(**mock):
+        payload = {**body(), "mock": {"tokens": 4, **mock}}
+        await c.post("/v1/chat/completions", content=orjson.dumps(payload))
+
+    async with client(app) as c:
+        await send()
+        await send(no_usage=True)
+        await send(status=500)
+        try:
+            await send(cut_after=1)
+        except mock_provider.MockCut:
+            pass
+        now[0] += 3600
+        await send(prompt_tokens=1000)
+        data = (await c.get(EXPORT, params=usage())).json()
+    assert [b["start_time"] for b in data["data"]] == [HOUR, HOUR + 3600, HOUR + 7200]
+    first, second, third = (b["results"] for b in data["data"])
+    assert [(r["model"], r["num_model_requests"], r["input_tokens"], r["output_tokens"]) for r in first] == [
+        ("mock-small", 3, 3 * prompt, 4 + 4 + 1)
+    ]
+    assert (second[0]["input_tokens"], second[0]["output_tokens"]) == (1000, 4) and third == []
+    assert data["has_more"] is False and data["next_page"] is None
+
+
+async def test_usage_export_pages_and_checks_its_parameters():
+    app = mock_provider.create_app(wall=lambda: HOUR)
+    async with client(app) as c:
+        first = (await c.get(EXPORT, params=usage(limit=2))).json()
+        assert len(first["data"]) == 2 and first["has_more"]
+        rest = (await c.get(EXPORT, params=usage(limit=2, page=first["next_page"]))).json()
+        assert [b["start_time"] for b in rest["data"]] == [HOUR + 7200] and not rest["has_more"]
+        for bad in ({"bucket_width": "1d"}, {"group_by": "project_id"}, {"limit": 169}, {"start_time": "x"}):
+            assert (await c.get(EXPORT, params=usage(**bad))).status_code == 400
+        assert (await c.get("/mock/stats")).status_code == 200

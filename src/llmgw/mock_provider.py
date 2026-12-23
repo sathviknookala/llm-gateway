@@ -34,6 +34,11 @@ stream ends, which is what the gateway refunds against. A request arriving
 when the window's RPM is used up, or its counted tokens already reach TPM, gets
 429 with `retry-after` = seconds to the window's end.
 
+Usage export: `GET /v1/organization/usage/completions` answers like OpenAI's
+(hourly buckets grouped by model, paged). It bills what the TPM limit counts,
+in the hour the call ended on `create_app(wall=)`: cut, disconnected and
+missing-usage streams included, errors not.
+
 The mock's tokenizer: ceil(chars / 4) per message plus 3, plus 3 per request.
 The gateway's estimate (llmgw.pricing) is built to stay at or above it.
 
@@ -66,6 +71,13 @@ class MockCut(Exception):
 
 
 @dataclass
+class Billed:
+    requests: int = 0
+    input: int = 0
+    output: int = 0
+
+
+@dataclass
 class MockState:
     requests: list[dict[str, Any]] = field(default_factory=list)
     completed: int = 0
@@ -78,6 +90,7 @@ class MockState:
     faulted: int = 0  # requests a scenario turned into an error, a drop or missing usage
     events_applied: int = 0
     body_calls: dict[str, int] = field(default_factory=dict)  # requests seen per body (scenario draws)
+    billed: dict[tuple[int, str], "Billed"] = field(default_factory=dict)  # (hour's epoch seconds, model)
 
 
 @dataclass
@@ -129,6 +142,7 @@ def _sse(obj: object) -> bytes:
 def create_app(
     *, tpm: int | None = None, rpm: int | None = None, window_s: float | None = None,
     scenario: Scenario | None = None, clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
 ) -> Starlette:
     state = MockState()
     if scenario is not None:
@@ -139,6 +153,14 @@ def create_app(
     faults = dict(scenario.faults) if scenario is not None else {}
     pending = list(scenario.events) if scenario is not None else []
     started = clock()
+
+    def bill(model: str, prompt: int, completion: int) -> None:
+        window.used(prompt + completion)
+        state.tokens_served += prompt + completion
+        hour = state.billed.setdefault((int(wall()) // 3600 * 3600, model), Billed())
+        hour.requests += 1
+        hour.input += prompt
+        hour.output += completion
 
     def apply(changes: dict[str, Any]) -> None:
         for k, v in changes.items():
@@ -216,8 +238,7 @@ def create_app(
         cut_after = sc.get("cut_after")
 
         if not body.get("stream"):
-            window.used(prompt + n)
-            state.tokens_served += prompt + n
+            bill(model, prompt, n)
             text = "".join(f"tok{i} " for i in range(n))
             return JSONResponse({
                 "id": cid, "object": "chat.completion", "created": created, "model": model,
@@ -263,8 +284,7 @@ def create_app(
                 state.disconnected += 1
                 raise
             finally:
-                window.used(prompt + sent)
-                state.tokens_served += prompt + sent
+                bill(model, prompt, sent)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -283,11 +303,39 @@ def create_app(
         return JSONResponse({"tpm": window.tpm, "rpm": window.rpm, "faults": faults})
 
     async def stats(request: Request) -> Response:
-        out = {k: v for k, v in asdict(state).items() if k not in ("requests", "script_calls", "body_calls")}
+        out = {k: v for k, v in asdict(state).items() if k not in ("requests", "script_calls", "body_calls", "billed")}
         out.update(requests=len(state.requests), tpm=window.tpm, rpm=window.rpm, faults=faults)
         return JSONResponse(out)
 
+    async def usage_export(request: Request) -> Response:
+        q = request.query_params
+        try:
+            start, end = int(q["start_time"]), int(q.get("end_time") or wall())
+            limit = int(q.get("limit", 24))
+            first = int(q["page"].removeprefix("page_")) if "page" in q else start // 3600 * 3600
+        except (KeyError, ValueError):
+            return JSONResponse({"error": {"message": "bad start_time, end_time, limit or page"}}, status_code=400)
+        if q.get("bucket_width") != "1h" or q.getlist("group_by") != ["model"] or not 1 <= limit <= 168:
+            return JSONResponse(
+                {"error": {"message": "the mock serves bucket_width=1h, group_by=model, limit 1-168"}}, status_code=400
+            )
+        hours = range(first, end, 3600)
+        data = [{
+            "object": "bucket", "start_time": hour, "end_time": hour + 3600,
+            "results": [{
+                "object": "organization.usage.completions.result",
+                "input_tokens": b.input, "output_tokens": b.output, "input_cached_tokens": 0,
+                "input_audio_tokens": 0, "output_audio_tokens": 0, "num_model_requests": b.requests,
+                "project_id": None, "user_id": None, "api_key_id": None, "model": model, "batch": None,
+            } for (h, model), b in sorted(state.billed.items()) if h == hour],
+        } for hour in hours[:limit]]
+        more = len(hours) > limit
+        return JSONResponse({
+            "object": "page", "data": data, "has_more": more, "next_page": f"page_{hours[limit]}" if more else None,
+        })
+
     app = Starlette(routes=[
+        Route("/v1/organization/usage/completions", usage_export, methods=["GET"]),
         Route("/v1/chat/completions", chat, methods=["POST"]),
         Route("/mock/config", config, methods=["POST"]),
         Route("/mock/stats", stats, methods=["GET"]),
