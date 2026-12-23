@@ -85,4 +85,36 @@ async def check_ledger(conn: asyncpg.Connection) -> list[str]:
     ):
         problems.append(f"job {r['id']} is {r['state']} but its hold is {r['hold_state']}")
 
+    # Every recorded call agrees with what the ledger did about it. Tolerated,
+    # because a process from before V6 can leave them during a deploy and nothing
+    # would clear them: an open call whose hold expired, and an unknown call whose
+    # attempt was later fenced with a cost. `reconciler --apply` refuses on both.
+    for r in await conn.fetch(
+        """
+        SELECT c.id, c.state, c.booked, h.state AS hold_state, h.settled_amount
+        FROM provider_calls c JOIN holds h ON h.id = c.hold_id
+        WHERE c.job_id IS NULL AND NOT CASE h.state
+                WHEN 'held' THEN c.state = 'open'
+                WHEN 'settled' THEN c.state IN ('reported', 'estimated') AND c.booked = h.settled_amount
+                WHEN 'released' THEN c.state = 'unbilled'
+                ELSE c.state IN ('unknown', 'open')
+              END
+        """
+    ):
+        problems.append(
+            f"call {r['id']} is {r['state']} with {r['booked']} booked, but its hold is {r['hold_state']}"
+            f" at {r['settled_amount']}"
+        )
+
+    for r in await conn.fetch(
+        """
+        SELECT c.id, c.booked, a.cost, a.job_id, a.attempt
+        FROM provider_calls c JOIN job_attempts a ON a.job_id = c.job_id AND a.attempt = c.attempt
+        WHERE c.booked <> a.cost AND NOT (c.state = 'unknown' AND a.outcome = 'fenced')
+        """
+    ):
+        problems.append(
+            f"call {r['id']} booked {r['booked']}, but job {r['job_id']} attempt {r['attempt']} cost {r['cost']}"
+        )
+
     return problems

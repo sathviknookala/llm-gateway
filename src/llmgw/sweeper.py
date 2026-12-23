@@ -2,8 +2,8 @@
 
 A gateway close that failed, or a process that died mid-stream, leaves a hold
 in `held`. Once its `expires_at` passes, the sweeper expires it, which returns
-the full amount to the team. Any provider cost for that call is left to
-reconciliation (a settle after expiry is rejected by the ledger).
+the full amount to the team. The call is marked `unknown`: any provider cost for
+it is left to reconciliation (a settle after expiry is rejected by the ledger).
 
 Each hold is expired in its own transaction, on the connection that selected
 it with `FOR UPDATE SKIP LOCKED`:
@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable
 import asyncpg
 import structlog
 
-from llmgw import metrics, stats
+from llmgw import calls, metrics, stats
 from llmgw.jobs import queue
 from llmgw.jobs.queue import JobState
 from llmgw.jobs.errors import JobNotFound
@@ -73,6 +73,7 @@ async def sweep_once(pool: asyncpg.Pool, *, batch: int = 500) -> int:
                     if hold_id is None:
                         break
                     await holds.expire(conn, hold_id=hold_id)
+                    await calls.mark_unknown(conn, hold_id=hold_id)
                 expired += 1
                 metrics.SWEEPER_ACTIONS.labels("hold_expired").inc()
                 log.info("hold_expired", hold_id=hold_id)

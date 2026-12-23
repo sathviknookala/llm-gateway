@@ -9,7 +9,7 @@ One attempt, each step on its own (nothing network-shaped in a transaction):
    and the lease heartbeat, as siblings in one task group. A heartbeat that
    finds the lease gone raises LeaseLost, which cancels the call;
 4. finish, in one transaction: `complete` (settle + result) or `fail_attempt`
-   (retry loss, then requeue / failed / dead). It runs as its own task under a
+   (retry loss, then requeue / failed / dead), each with the provider call's row. It runs as its own task under a
    shield, like the gateway's close, so cancelling the worker can't stop the
    commit; `run()` drains pending finishes on shutdown;
 5. refund unused rate-limit tokens.
@@ -41,6 +41,7 @@ import orjson
 import structlog
 
 from llmgw import looplag, metrics
+from llmgw.calls import CallReport, CallState
 from llmgw.config import Settings
 from llmgw.db import transaction
 from llmgw.gateway.meter import StreamMeter
@@ -371,16 +372,29 @@ class Worker:
                     await asyncio.sleep(0.05 * n)
         raise AssertionError("unreachable")
 
+    @staticmethod
+    def _report(a: _Attempt) -> CallReport | None:
+        """The attempt's provider call, valued the way `_write` costs it. None if nothing was sent."""
+        if not a.sent:
+            return None
+        if a.unreachable or (a.status is not None and a.status != 200):
+            return CallReport(CallState.UNBILLED, a.price)
+        usage = a.meter.usage
+        if a.completed and usage is not None:
+            return CallReport(CallState.REPORTED, a.price, usage.prompt_tokens, usage.completion_tokens)
+        return CallReport(CallState.ESTIMATED, a.price, a.job.prompt_estimate, a.counted_output)
+
     async def _write(self, a: _Attempt) -> Outcome:
         job, s = a.job, self.settings
         backoff = dict(base_s=s.job_retry_base_s, cap_s=s.job_retry_cap_s, rand=self.rand)
+        reported = dict(call=self._report(a), sent_at=job.leased_at)
 
         async def fail(*, permanent: bool, cost_: int, flagged: bool, error: str) -> Outcome:
             async with transaction(self.pool) as conn:
                 return await queue.fail_attempt(
                     conn, job_id=job.id, token=job.lease_token, attempt=job.attempts,
                     permanent=permanent, cost=cost_, flagged=flagged, error=error,
-                    retry_after_s=a.retry_after_s, **backoff,
+                    retry_after_s=a.retry_after_s, **backoff, **reported,
                 )
 
         if a.refusal is not None:
@@ -408,7 +422,7 @@ class Worker:
                 async with transaction(self.pool) as conn:
                     return await queue.complete(
                         conn, job_id=job.id, token=job.lease_token, attempt=job.attempts,
-                        actual=actual, flagged=flagged, result=a.meter.result(),
+                        actual=actual, flagged=flagged, result=a.meter.result(), **reported,
                     )
             except InvalidHoldState:
                 # The hold was closed by another path; its provider cost goes to reconciliation.

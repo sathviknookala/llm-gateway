@@ -14,7 +14,8 @@ Every hold placed here is closed exactly once, on every exit path:
   corrects flagged postings later.
 
 The close runs in `finally` under `anyio.CancelScope(shield=True)` with a
-timeout inside it. Cancellation in anyio is level-triggered: without the
+timeout inside it. The provider call's row (`llmgw.calls`) is written with the
+hold and finished with its close. Cancellation in anyio is level-triggered: without the
 shield, the first await in the settle would be cancelled too. If the process
 dies before the close commits, the hold-expiry sweeper refunds the hold.
 
@@ -54,7 +55,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from llmgw import auth, looplag, metrics
+from llmgw import auth, calls, looplag, metrics
+from llmgw.calls import CallReport, CallState
 from llmgw.config import Settings
 from llmgw.db import create_pool, transaction
 from llmgw.gateway import jobs
@@ -195,6 +197,7 @@ class ChatCompletions:
                         expires_at=datetime.now(UTC) + timedelta(seconds=settings.hold_ttl_s),
                         request_id=request_id,
                     )
+                    await calls.open_sync(conn, hold_id=hold.id, team_id=team_id, model=model, price=price)
             except InsufficientCredits:
                 await self._refund_tokens(team_id, model, reserved_tokens, debited)
                 return await _refuse(
@@ -342,18 +345,23 @@ class ChatCompletions:
         if call.refused:
             op, actual, flagged = "release", 0, False
             used_tokens = 0
+            report = CallReport(CallState.UNBILLED, call.price)
         elif meter.usage is not None:
             op, flagged = "settle", False
             actual = cost(call.price, meter.usage.prompt_tokens, meter.usage.completion_tokens)
             used_tokens = meter.usage.prompt_tokens + meter.usage.completion_tokens
+            report = CallReport(
+                CallState.REPORTED, call.price, meter.usage.prompt_tokens, meter.usage.completion_tokens
+            )
         else:
             op, flagged = "settle", True
             output = estimate_output_tokens(meter.content_chunks, meter.content_chars)
             actual = cost(call.price, call.prompt_estimate, output)
             used_tokens = call.prompt_estimate + output if call.sent_upstream else 0
+            report = CallReport(CallState.ESTIMATED, call.price, call.prompt_estimate, output)
 
         try:
-            await self._close_hold(call, op, actual, flagged)
+            await self._close_hold(call, op, actual, flagged, report)
         finally:
             # Outside the close's timeout, with its own: tokens follow what the
             # provider used, whether or not the ledger write went through.
@@ -361,7 +369,9 @@ class ChatCompletions:
                 call.team_id, call.model, max(0, call.reserved_tokens - used_tokens), call.debited
             )
 
-    async def _close_hold(self, call: _Call, op: str, actual: int, flagged: bool) -> None:
+    async def _close_hold(
+        self, call: _Call, op: str, actual: int, flagged: bool, report: CallReport
+    ) -> None:
         fields = dict(request_id=call.request_id, hold_id=call.hold_id, team_id=call.team_id,
                       op=op, actual=actual, flagged=flagged, client_gone=call.client_gone)
         try:
@@ -373,8 +383,13 @@ class ChatCompletions:
                         async with transaction(self.gw.pool) as conn:
                             if op == "release":
                                 await holds.release(conn, hold_id=call.hold_id)
+                                booked = 0
                             else:
-                                await holds.settle(conn, hold_id=call.hold_id, actual=actual, flagged=flagged)
+                                settled = await holds.settle(
+                                    conn, hold_id=call.hold_id, actual=actual, flagged=flagged
+                                )
+                                booked = settled.charged
+                            await calls.finish_sync(conn, hold_id=call.hold_id, report=report, booked=booked)
                         break
                     except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError):
                         # Closes are idempotent by key, so a retry after an unknown outcome is safe.

@@ -4,8 +4,11 @@ Writers run inside the caller's transaction (`require_transaction`); `lease`
 and `renew` are single statements and run on a pool or a bare connection.
 
 Lock order, on every path: the job row first, then its hold row, then balance
-rows (which the ledger locks in account_id order). Nothing locks a hold and
-then its job.
+rows (which the ledger locks in account_id order), then the provider_calls row.
+Nothing locks a hold and then its job.
+
+A finish that made a provider call passes its `CallReport`, recorded with the
+attempt row (`llmgw.calls`); a reclaim records the call as `unknown`.
 
 Fencing: every lease bumps `lease_token`, which is never decremented. A worker
 finishes its attempt with the token it leased; a finish whose token no longer
@@ -29,6 +32,8 @@ from typing import Any
 import asyncpg
 import orjson
 
+from llmgw import calls
+from llmgw.calls import CallReport, CallState
 from llmgw.db import require_transaction
 from llmgw.jobs.errors import JobConflict, JobNotFound, LeaseLost
 from llmgw.ledger import holds, losses
@@ -78,12 +83,13 @@ class Job:
     finished_at: datetime | None
     request_hash: bytes
     started_at: datetime | None  # first lease
+    leased_at: datetime | None  # latest lease; null if a pre-V6 worker took it
 
 
 _COLUMNS = (
     "id, team_id, hold_id, idempotency_key, model, request, prompt_estimate, max_tokens,"
     " state, attempts, max_attempts, lease_token, run_after, locked_until, deadline,"
-    " last_error, result, created_at, finished_at, request_hash, started_at"
+    " last_error, result, created_at, finished_at, request_hash, started_at, leased_at"
 )
 
 
@@ -217,7 +223,7 @@ async def _activate(conn: asyncpg.Connection, team_id: int, job_id: int) -> None
 _LEASE_SET = """
     SET state = 'running', attempts = attempts + 1, lease_token = lease_token + 1,
         locked_until = now() + make_interval(secs => $2), worker = $1, updated_at = now(),
-        started_at = coalesce(started_at, now())
+        started_at = coalesce(started_at, now()), leased_at = now()
 """
 
 
@@ -307,6 +313,16 @@ async def _insert_attempt(
     )
 
 
+async def _record_call(
+    conn: asyncpg.Connection, job: Job, attempt: int, call: CallReport | None, sent_at: datetime | None, booked: int
+) -> None:
+    if call is not None:
+        await calls.record_attempt(
+            conn, job_id=job.id, attempt=attempt, team_id=job.team_id, hold_id=job.hold_id, model=job.model,
+            sent_at=sent_at, report=call, booked=booked,
+        )
+
+
 async def _loss(conn: asyncpg.Connection, job: Job, attempt: int, cost: int, flagged: bool) -> int | None:
     if cost <= 0:
         return None
@@ -317,7 +333,8 @@ async def _loss(conn: asyncpg.Connection, job: Job, attempt: int, cost: int, fla
 
 
 async def _record_fenced(
-    conn: asyncpg.Connection, job: Job, attempt: int, cost: int, flagged: bool, error: str | None
+    conn: asyncpg.Connection, job: Job, attempt: int, cost: int, flagged: bool, error: str | None,
+    call: CallReport | None, sent_at: datetime | None,
 ) -> Outcome:
     """A finish whose lease is gone. The job row is already locked by the caller."""
     row = await conn.fetchrow(
@@ -340,6 +357,7 @@ async def _record_fenced(
             """,
             job.id, attempt, cost, flagged, posting_id, error,
         )
+    await _record_call(conn, job, attempt, call, sent_at, cost)
     return Outcome.FENCED
 
 
@@ -352,19 +370,23 @@ async def complete(
     actual: int,
     flagged: bool,
     result: dict[str, Any],
+    call: CallReport | None = None,
+    sent_at: datetime | None = None,
 ) -> Outcome:
     """Settle the hold, store the result and mark the job succeeded, in one transaction.
 
     A fenced worker's actual cost goes to retry_loss instead. InvalidHoldState
     from the settle (the hold was closed by another path) aborts the transaction.
+    `sent_at` is the caller's own `leased_at`: a fenced finish finds a later one on the row.
     """
     require_transaction(conn)
     job, current = await _lock_attempt(conn, job_id, token, attempt)
     if not current:
-        return await _record_fenced(conn, job, attempt, actual, flagged, "lease_lost")
+        return await _record_fenced(conn, job, attempt, actual, flagged, "lease_lost", call, sent_at)
     settled = await holds.settle(conn, hold_id=job.hold_id, actual=actual, flagged=flagged)
     await _insert_attempt(conn, job_id, attempt, Outcome.SUCCEEDED, cost=settled.charged,
                           flagged=flagged or settled.uncovered > 0)
+    await _record_call(conn, job, attempt, call, sent_at, settled.charged)
     await conn.execute(
         """
         UPDATE jobs SET state = 'succeeded', result = $2::jsonb, locked_until = NULL,
@@ -418,6 +440,8 @@ async def fail_attempt(
     base_s: float,
     cap_s: float,
     rand: Callable[[], float],
+    call: CallReport | None = None,
+    sent_at: datetime | None = None,
 ) -> Outcome:
     """Record a failed attempt and decide what happens to the job.
 
@@ -430,11 +454,12 @@ async def fail_attempt(
     require_transaction(conn)
     job, current = await _lock_attempt(conn, job_id, token, attempt)
     if not current:
-        return await _record_fenced(conn, job, attempt, cost, flagged, error)
+        return await _record_fenced(conn, job, attempt, cost, flagged, error, call, sent_at)
     outcome = Outcome.PERMANENT if permanent else Outcome.RETRYABLE
     posting_id = await _loss(conn, job, attempt, cost, flagged)
     await _insert_attempt(conn, job_id, attempt, outcome, cost=cost, flagged=flagged,
                           posting_id=posting_id, error=error)
+    await _record_call(conn, job, attempt, call, sent_at, cost)
     if permanent or job.attempts >= job.max_attempts:
         await _release_if_held(conn, job.hold_id)
         await _finish(conn, job_id, JobState.FAILED if permanent else JobState.DEAD, error)
@@ -479,6 +504,7 @@ async def reclaim(
     if not expired:
         return None
     await _insert_attempt(conn, job_id, job.attempts, Outcome.LOST, error="lease_lost")
+    await _record_call(conn, job, job.attempts, CallReport(CallState.UNKNOWN, None), job.leased_at, 0)
     past_deadline = await conn.fetchval("SELECT $1::timestamptz <= now()", job.deadline)
     if job.attempts >= job.max_attempts or past_deadline:
         await _release_if_held(conn, job.hold_id)
