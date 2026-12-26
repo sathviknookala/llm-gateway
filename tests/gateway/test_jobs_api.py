@@ -66,6 +66,10 @@ async def test_refusals(env, conn):
         (body(n=2), 400, "invalid_request"),
         (body(model="nope"), 404, "model_not_found"),
         (body(max_tokens=0), 400, "invalid_request"),
+        (body(max_tokens=2**31), 400, "invalid_request"),
+        (body(messages=["hi"]), 400, "invalid_request"),
+        (body(messages=[{"role": "user", "content": "a\x00b"}]), 400, "invalid_request"),
+        (body(metadata={"k\x00": 1}), 400, "invalid_request"),
         ({"model": "mock-small"}, 400, "invalid_request"),
     ]
     for payload, status, code in cases:
@@ -74,6 +78,19 @@ async def test_refusals(env, conn):
     r = await env.client.post("/v1/jobs", json=body(), headers={"authorization": "Bearer nope"})
     assert r.status_code == 401
     assert await counts(conn) == (0, 0)
+
+
+async def test_an_escaped_backslash_is_not_a_nul(env, conn):
+    text = "\\u0000 and \\\\u0000"
+    r = await env.client.post("/v1/jobs", json=body(messages=[{"role": "user", "content": text}]))
+    assert r.status_code == 202
+    assert await conn.fetchval("SELECT request->'messages'->0->>'content' FROM jobs") == text
+
+
+async def test_get_with_an_id_past_bigint_is_404(env, conn):
+    for job_id in (2**63, 10**30):
+        r = await env.client.get(f"/v1/jobs/{job_id}")
+        assert (r.status_code, r.json()["error"]["code"]) == (404, "job_not_found")
 
 
 async def test_get_returns_own_jobs_only(env, conn):

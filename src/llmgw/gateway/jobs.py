@@ -15,7 +15,7 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from llmgw import auth, metrics
+from llmgw import auth, jsonio, metrics
 from llmgw.db import transaction
 from llmgw.gateway.request import Refusal, parse_chat
 from llmgw.jobs import queue
@@ -24,12 +24,18 @@ from llmgw.ledger.errors import IdempotencyConflict, InsufficientCredits
 from llmgw.pricing import cost
 
 MAX_KEY_LENGTH = 255
+MAX_JOB_ID = 2**63 - 1
 
 
 def _error(status: int, message: str, code: str) -> JSONResponse:
     """Every job-route error is a refusal: nothing was enqueued."""
     metrics.REFUSALS.labels(code).inc()
     return JSONResponse({"error": {"message": message, "type": "llmgw", "code": code}}, status_code=status)
+
+
+def _has_nul(value: Any) -> bool:
+    """Whether any string holds U+0000, which jsonb can't store. Escaped backslashes are dropped first."""
+    return b"\\u0000" in jsonio.dumps(value).replace(b"\\\\", b"")
 
 
 def job_json(job: queue.Job) -> dict[str, Any]:
@@ -75,6 +81,8 @@ async def submit(request: Request) -> JSONResponse:
 
     stored = {k: v for k, v in parsed.body.items() if k not in ("stream", "stream_options")}
     stored[parsed.cap_field] = parsed.max_tokens
+    if _has_nul(stored):
+        return _error(400, "a job can't contain the character U+0000", "invalid_request")
     amount = max(1, cost(parsed.price, parsed.prompt_estimate, parsed.max_tokens))
     try:
         async with transaction(gw.pool) as conn:
@@ -103,7 +111,8 @@ async def get(request: Request) -> JSONResponse:
     team_id = await _team(request)
     if team_id is None:
         return _error(401, "invalid API key", "invalid_api_key")
-    job = await queue.get_job(gw.pool, request.path_params["job_id"], team_id)
+    job_id = request.path_params["job_id"]
+    job = await queue.get_job(gw.pool, job_id, team_id) if job_id <= MAX_JOB_ID else None
     if job is None:
         return _error(404, "job not found", "job_not_found")
     return JSONResponse(job_json(job))

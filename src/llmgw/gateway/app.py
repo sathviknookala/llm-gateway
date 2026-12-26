@@ -166,6 +166,13 @@ class ChatCompletions:
             prompt_estimate = parsed.prompt_estimate
             reserved_tokens = parsed.reserved_tokens
             debited = False
+            # Built before the hold: nothing that can fail on the client's input runs after it.
+            upstream_body = jsonio.dumps({
+                **body,
+                cap_field: max_tokens,
+                "stream": True,
+                "stream_options": {**(body.get("stream_options") or {}), "include_usage": True},
+            })
             if gw.limiter is not None:
                 if gw.limiter.oversized(team_id, model, reserved_tokens):
                     return await _refuse(
@@ -207,12 +214,6 @@ class ChatCompletions:
                 await self._refund_tokens(team_id, model, reserved_tokens, debited)
                 raise
 
-            upstream_body = {
-                **body,
-                cap_field: max_tokens,
-                "stream": True,
-                "stream_options": {**(body.get("stream_options") or {}), "include_usage": True},
-            }
             call = _Call(hold.id, request_id, team_id, model, price, prompt_estimate, reserved_tokens, debited)
             call.arrived = arrived
             # Bound for the stream and the close: the close task copies this context.
@@ -233,7 +234,7 @@ class ChatCompletions:
             if gw.inflight == 0:
                 gw.idle.set()
 
-    async def _proxy(self, call: _Call, upstream_body: dict[str, Any], receive: Receive, send: Send) -> None:
+    async def _proxy(self, call: _Call, upstream_body: bytes, receive: Receive, send: Send) -> None:
         """Forward the request and stream the reply. Returns normally on cut-offs and disconnects."""
         async with anyio.create_task_group() as tg:
             tg.start_soon(self._watch_disconnect, receive, tg.cancel_scope, call)
@@ -261,14 +262,14 @@ class ChatCompletions:
                 scope.cancel()
                 return
 
-    async def _stream(self, call: _Call, upstream_body: dict[str, Any], send: Send) -> None:
+    async def _stream(self, call: _Call, upstream_body: bytes, send: Send) -> None:
         gw, settings = self.gw, self.gw.settings
         headers = {"content-type": "application/json", "accept-encoding": "identity"}
         if settings.upstream_api_key:
             headers["authorization"] = f"Bearer {settings.upstream_api_key}"
         req = gw.http.build_request(
             "POST", settings.upstream_url.rstrip("/") + "/v1/chat/completions",
-            content=jsonio.dumps(upstream_body), headers=headers,
+            content=upstream_body, headers=headers,
         )
         metrics.ADMISSION.observe(time.perf_counter() - call.arrived)
         call.sent_upstream = True

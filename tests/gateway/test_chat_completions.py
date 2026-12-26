@@ -139,6 +139,13 @@ async def test_rejects_revoked_key(conn, env, mock):
         ({**body(), "messages": "hi"}, 400, "invalid_request"),
         ({**body(), "max_tokens": 0}, 400, "invalid_request"),
         ({**body(), "max_tokens": "10"}, 400, "invalid_request"),
+        ({**body(), "max_tokens": 2**31}, 400, "invalid_request"),
+        ({**body(), "max_completion_tokens": 2**62}, 400, "invalid_request"),
+        ({**body(), "messages": ["hi"]}, 400, "invalid_request"),
+        ({**body(), "messages": [{"role": "user", "content": "hi"}, None]}, 400, "invalid_request"),
+        ({**body(), "stream_options": "x"}, 400, "invalid_request"),
+        ({**body(), "stream_options": [1]}, 400, "invalid_request"),
+        ({**body(), "stream_options": False}, 400, "invalid_request"),
     ],
 )
 async def test_rejects_bad_requests(conn, env, mock, payload, status, code):
@@ -149,8 +156,17 @@ async def test_rejects_bad_requests(conn, env, mock, payload, status, code):
 
 
 async def test_invalid_json(conn, env):
-    r = await env.client.post("/v1/chat/completions", content=b"{not json")
-    assert r.status_code == 400
+    for raw in (b"{not json", b'{"messages": [], "x": "\\ud800"}', b"[" * 100_000 + b"]" * 100_000):
+        r = await env.client.post("/v1/chat/completions", content=raw)
+        assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_json")
+    assert await holds(conn) == []
+
+
+async def test_stream_options_are_kept_and_null_is_allowed(conn, env, mock):
+    for options, sent in ((None, {"include_usage": True}), ({"x": 1}, {"x": 1, "include_usage": True})):
+        status, _, _ = await chat(env.client, {**body(), "stream_options": options})
+        assert status == 200
+        assert mock.state.requests[-1]["stream_options"] == sent
 
 
 async def test_insufficient_credits_is_402_and_nothing_is_sent(conn, env, mock):
