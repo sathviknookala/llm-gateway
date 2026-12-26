@@ -34,6 +34,7 @@ Not responsible for: the Flyway check (CI's `migrations` job does that), the loa
 - `gateway/test_jobs_api.py` — `POST /v1/jobs` and `GET /v1/jobs/{id}`.
 - `gateway/test_meter.py` — `StreamMeter` counting and result capture.
 - `test_config.py` — settings guards.
+- `test_jsonio.py` — what the parser refuses, and that the output bytes don't change.
 - `test_logs.py` — JSON log lines with bound context, stdlib records, exceptions.
 - `test_looplag.py` — a blocked loop shows up in the lag histogram.
 - `gateway/test_metrics.py` — gateway counters per exit path, `/metrics`, `/readyz` (DB down → 503, Redis down → still 200).

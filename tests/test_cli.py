@@ -18,11 +18,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-import orjson
 import pytest
 
 from gateway.conftest import Mock, serve
-from llmgw import auth, mock_provider, webhooks
+from llmgw import auth, jsonio, mock_provider, webhooks
 from llmgw.jobs import queue
 from llmgw.jobs.queue import JobState
 from llmgw.ledger import accounts, holds, postings
@@ -77,7 +76,7 @@ def free_port() -> int:
 
 def json_lines(log: Path) -> list[dict]:
     """Every line that looks like JSON must be JSON; return them parsed."""
-    return [orjson.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+    return [jsonio.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
 
 
 @pytest.fixture

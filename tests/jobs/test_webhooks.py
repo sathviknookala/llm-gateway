@@ -4,7 +4,6 @@ to a receiver on a real uvicorn server. Retries are made due with SQL."""
 import asyncio
 from dataclasses import dataclass, field
 
-import orjson
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -13,7 +12,7 @@ from starlette.routing import Route
 
 from conftest import metric
 from gateway.conftest import make_settings, serve
-from llmgw import stats, sweeper, webhooks
+from llmgw import jsonio, stats, sweeper, webhooks
 from llmgw.jobs import queue
 from llmgw.ledger import accounts
 from llmgw.ledger.checks import check_ledger
@@ -82,7 +81,7 @@ async def test_each_ending_writes_one_event(conn, pool, team, hook, end, state):
     finished_at = await conn.fetchval("SELECT finished_at FROM jobs WHERE id = $1", job_id)
     [row] = await outbox(conn)
     assert row["type"] == f"job.{state}" and row["job_id"] == job_id and row["state"] == "pending"
-    assert orjson.loads(row["body"]) == {
+    assert jsonio.loads(row["body"]) == {
         "type": f"job.{state}", "timestamp": finished_at.isoformat(), "data": {"job_id": job_id, "state": state},
     }
     assert await check_ledger(conn) == []

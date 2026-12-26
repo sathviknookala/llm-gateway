@@ -2,11 +2,10 @@
 
 import logging
 
-import orjson
 import pytest
 import structlog
 
-from llmgw import logs
+from llmgw import jsonio, logs
 
 
 @pytest.fixture
@@ -19,7 +18,7 @@ def json_logs(capsys):
 
 
 def lines(capsys) -> list[dict]:
-    return [orjson.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    return [jsonio.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
 
 
 def test_structlog_event_is_json_with_bound_context(json_logs):

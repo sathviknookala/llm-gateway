@@ -6,7 +6,7 @@ import socket
 import anyio
 import pytest
 
-from llmgw import auth
+from llmgw import auth, jsonio
 from llmgw.gateway.app import ChatCompletions
 from llmgw.ledger import accounts
 from llmgw.ledger.checks import check_ledger
@@ -286,7 +286,6 @@ async def test_client_disconnect_settles_and_closes_upstream(conn, env, mock):
 
 def _asgi_request(key: str, payload: dict):
     """Drive ChatCompletions directly, to cancel its task the way a server shutdown would."""
-    import orjson
 
     scope = {
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -303,7 +302,7 @@ def _asgi_request(key: str, payload: dict):
         nonlocal sent_body
         if not sent_body:
             sent_body = True
-            return {"type": "http.request", "body": orjson.dumps(payload), "more_body": False}
+            return {"type": "http.request", "body": jsonio.dumps(payload), "more_body": False}
         await asyncio.Event().wait()  # the client never leaves
 
     chunks: list[bytes] = []

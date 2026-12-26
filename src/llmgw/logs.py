@@ -44,7 +44,7 @@ def configure(fmt: str = "console", level: str = "info") -> None:
     if fmt not in FORMATS:
         raise ValueError(f"log format must be one of {FORMATS}, not {fmt!r}")
     if fmt == "json":
-        # stdlib json returns str; orjson's bytes would break the formatter.
+        # JSONRenderer returns str, which the formatter needs.
         tail = [structlog.processors.format_exc_info, structlog.processors.JSONRenderer()]
     else:
         tail = [structlog.dev.ConsoleRenderer()]

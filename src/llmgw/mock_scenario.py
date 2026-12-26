@@ -40,8 +40,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import orjson
 import yaml
+
+from llmgw import jsonio
 
 _DISTS = {"fixed": ("value",), "uniform": ("low", "high"), "normal": ("mean", "sd"), "lognormal": ("median", "sigma")}
 _SETTABLE = {"limits.tpm", "limits.rpm", "faults.error_rate", "faults.drop_stream_rate", "faults.missing_usage_rate"}
@@ -174,7 +175,7 @@ def load(path: str | Path) -> Scenario:
 
 def body_digest(body: dict[str, Any]) -> bytes:
     """A stable hash of the request body (key order doesn't matter)."""
-    return hashlib.sha256(orjson.dumps(body, option=orjson.OPT_SORT_KEYS)).digest()
+    return hashlib.sha256(jsonio.dumps(body, sort_keys=True)).digest()
 
 
 def _rng(seed: int, digest: bytes, *extra: int) -> random.Random:

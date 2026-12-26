@@ -28,6 +28,7 @@ Reproduce with `uv run python bench/run_load.py`, `uv run python bench/faults.py
 - 12,000 streams, 200.0/s achieved, 0 failed checks (every response was 200 and carried a usage block).
 - The p99 is start-up cost: the run begins on a gateway that has just started; the likely cause is each new database connection preparing its first queries. Four 20 s runs in a row against one gateway gave p99 54.5 ms, then 5.9, 6.2 and 6.3 ms.
 - Recording each provider call (milestone 7: one more INSERT and UPDATE in existing transactions) costs about 0.2 ms at p50 and 0.2–0.3 ms at p95 on a warm gateway. Warm p99 is unchanged (the same four runs on the code before it: 41.0, then 6.1, 6.1 and 5.9 ms).
+- Replacing `orjson` with the standard library's `json` (2026-12-25, because of unpatched CVEs) left the added p50 at 2.6 ms and moved the added p95 from 3.1 to 3.4 ms: one 60 s run of each version, back to back. The table above is from before the change.
 - The gateway's own admission histogram (auth, parse, hold commit, up to the upstream send) agrees: p95 2.4 ms.
 - Gateway event-loop lag p99 during the run: 1.0 ms, so the p95 above measures the design, not a starved loop.
 

@@ -46,8 +46,8 @@ from pathlib import Path
 
 import asyncpg
 import httpx
-import orjson
 
+from llmgw import jsonio
 from llmgw.config import Settings
 from llmgw.gateway.meter import StreamMeter
 from llmgw.pricing import estimate_prompt_tokens
@@ -287,8 +287,8 @@ async def stream(client: httpx.AsyncClient, body: dict, *, long: bool, cut_after
             if r.status_code != 200:
                 raw = await r.aread()
                 try:
-                    out["code"] = orjson.loads(raw)["error"].get("code")
-                except (orjson.JSONDecodeError, KeyError, TypeError, AttributeError):
+                    out["code"] = jsonio.loads(raw)["error"].get("code")
+                except (ValueError, KeyError, TypeError, AttributeError):
                     out["code"] = "unreadable"
                 trip.seen(r.status_code, out["code"])
                 return out

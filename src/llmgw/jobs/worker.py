@@ -37,10 +37,9 @@ from typing import Any
 import anyio
 import asyncpg
 import httpx
-import orjson
 import structlog
 
-from llmgw import looplag, metrics
+from llmgw import jsonio, looplag, metrics
 from llmgw.calls import CallReport, CallState
 from llmgw.config import Settings
 from llmgw.db import transaction
@@ -252,7 +251,7 @@ class Worker:
             headers["authorization"] = f"Bearer {s.upstream_api_key}"
         req = self.http.build_request(
             "POST", s.upstream_url.rstrip("/") + "/v1/chat/completions",
-            content=orjson.dumps(body), headers=headers,
+            content=jsonio.dumps(body), headers=headers,
         )
         a.sent = True
         try:

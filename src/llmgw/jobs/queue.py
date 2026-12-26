@@ -33,9 +33,8 @@ from enum import StrEnum
 from typing import Any
 
 import asyncpg
-import orjson
 
-from llmgw import calls, webhooks
+from llmgw import calls, jsonio, webhooks
 from llmgw.calls import CallReport, CallState
 from llmgw.db import require_transaction
 from llmgw.jobs.errors import JobConflict, JobNotFound, LeaseLost
@@ -98,8 +97,8 @@ _COLUMNS = (
 
 def _job(row: asyncpg.Record) -> Job:
     d = dict(row)
-    d["request"] = orjson.loads(d["request"])
-    d["result"] = None if d["result"] is None else orjson.loads(d["result"])
+    d["request"] = jsonio.loads(d["request"])
+    d["result"] = None if d["result"] is None else jsonio.loads(d["result"])
     d["state"] = JobState(d["state"])
     d["request_hash"] = bytes(d["request_hash"])
     return Job(**d)
@@ -179,7 +178,7 @@ async def enqueue(
         ON CONFLICT (team_id, idempotency_key) DO NOTHING
         RETURNING {_COLUMNS}
         """,
-        team_id, hold.id, idempotency_key, digest, model, orjson.dumps(request).decode(),
+        team_id, hold.id, idempotency_key, digest, model, jsonio.dumps(request).decode(),
         prompt_estimate, max_tokens, max_attempts, deadline,
     )
     if row is not None:
@@ -397,7 +396,7 @@ async def complete(
          WHERE id = $1
         RETURNING finished_at
         """,
-        job_id, orjson.dumps(result).decode(),
+        job_id, jsonio.dumps(result).decode(),
     )
     await webhooks.enqueue(
         conn, job_id=job_id, team_id=job.team_id, state=str(JobState.SUCCEEDED), finished_at=finished_at

@@ -12,7 +12,8 @@ rebuild a non-streaming `chat.completion`.
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
+from llmgw import jsonio
+
 
 
 @dataclass(frozen=True)
@@ -47,8 +48,8 @@ class StreamMeter:
             self.done = True
             return
         try:
-            event = orjson.loads(payload)
-        except orjson.JSONDecodeError:
+            event = jsonio.loads(payload)
+        except ValueError:
             return
         if not isinstance(event, dict):
             return

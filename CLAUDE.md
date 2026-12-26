@@ -27,6 +27,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - `src/llmgw/auth.py` — team API keys, stored as SHA-256 hashes
 - `src/llmgw/mock_provider.py` — deterministic OpenAI-compatible provider; fault scenarios via a `mock` body field (per-attempt with `key` + `script`); optional fixed-window TPM/RPM limits; an OpenAI-shaped usage export; `/mock/config` and `/mock/stats`
 - `src/llmgw/mock_scenario.py` — seeded scenario files for the mock (`LLMGW_MOCK_SCENARIO`): output lengths per job type (per body), latency, faults (per attempt), limits and their window, and timed events
+- `src/llmgw/jsonio.py` — strict standard-library JSON for request, stream and job bodies (replaced orjson, which has unpatched CVEs)
 - `src/llmgw/db.py` — asyncpg pool, `transaction()` helper, `require_transaction()`
 - `src/llmgw/config.py` — settings from `LLMGW_*` env vars
 - `src/llmgw/metrics.py` — every Prometheus metric, on the default registry; `looplag.py` — event-loop lag monitor; `stats.py` — gauges read from the database and the periodic `check_ledger`, run by the sweeper

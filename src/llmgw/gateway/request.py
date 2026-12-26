@@ -9,8 +9,7 @@ model, a bad output cap.
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
-
+from llmgw import jsonio
 from llmgw.config import Settings
 from llmgw.pricing import Price, estimate_prompt_tokens
 
@@ -39,8 +38,8 @@ class Refusal:
 
 def parse_chat(raw: bytes, settings: Settings, *, stream: bool) -> Parsed | Refusal:
     try:
-        body = orjson.loads(raw)
-    except orjson.JSONDecodeError:
+        body = jsonio.loads(raw)
+    except ValueError:
         return Refusal(400, "body is not valid JSON", "invalid_json")
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         return Refusal(400, "`messages` must be a list", "invalid_request")

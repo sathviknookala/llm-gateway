@@ -29,10 +29,9 @@ from urllib.parse import urlsplit
 
 import asyncpg
 import httpx
-import orjson
 import structlog
 
-from llmgw import metrics
+from llmgw import jsonio, metrics
 from llmgw.config import Settings
 from llmgw.db import require_transaction
 
@@ -50,7 +49,7 @@ async def enqueue(
     """Record that a job ended, if its team has a webhook. Same transaction as the ending."""
     require_transaction(conn)
     event = f"job.{state}"
-    body = orjson.dumps({
+    body = jsonio.dumps({
         "type": event, "timestamp": finished_at.isoformat(), "data": {"job_id": job_id, "state": state},
     }).decode()
     await conn.execute(

@@ -1,12 +1,12 @@
 """StreamMeter: counting, and rebuilding a chat.completion with collect=True."""
 
-import orjson
 
+from llmgw import jsonio
 from llmgw.gateway.meter import StreamMeter
 
 
 def sse(obj) -> bytes:
-    return b"data: " + orjson.dumps(obj) + b"\n\n"
+    return b"data: " + jsonio.dumps(obj) + b"\n\n"
 
 
 def chunk(delta, finish=None):

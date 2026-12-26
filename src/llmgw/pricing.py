@@ -10,7 +10,8 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-import orjson
+from llmgw import jsonio
+
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ def load_prices(raw: str | None) -> dict[str, Price]:
     """Parse LLMGW_PRICES: {"model": {"input": n, "output": n}, ...}. Unset → defaults."""
     if not raw:
         return dict(DEFAULT_PRICES)
-    table = orjson.loads(raw)
+    table = jsonio.loads(raw)
     return {model: Price(int(p["input"]), int(p["output"])) for model, p in table.items()}
 
 
@@ -66,9 +67,9 @@ def _content_chars(content: object) -> int:
                 total += len(str(part.get("text", "")))
             else:
                 # Non-text parts aren't priced yet; count their serialised size.
-                total += len(orjson.dumps(part))
+                total += len(jsonio.dumps(part))
         return total
-    return len(orjson.dumps(content))
+    return len(jsonio.dumps(content))
 
 
 def estimate_prompt_tokens(messages: list[Mapping[str, object]]) -> int:

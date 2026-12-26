@@ -45,7 +45,6 @@ from typing import Any
 import anyio
 import asyncpg
 import httpx
-import orjson
 import structlog
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -55,7 +54,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from llmgw import auth, calls, looplag, metrics
+from llmgw import auth, calls, jsonio, looplag, metrics
 from llmgw.calls import CallReport, CallState
 from llmgw.config import Settings
 from llmgw.db import create_pool, transaction
@@ -117,7 +116,7 @@ class _Call:
 
 
 def _error_body(message: str, code: str) -> bytes:
-    return orjson.dumps({"error": {"message": message, "type": "llmgw", "code": code}})
+    return jsonio.dumps({"error": {"message": message, "type": "llmgw", "code": code}})
 
 
 async def _send_json(send: Send, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
@@ -269,7 +268,7 @@ class ChatCompletions:
             headers["authorization"] = f"Bearer {settings.upstream_api_key}"
         req = gw.http.build_request(
             "POST", settings.upstream_url.rstrip("/") + "/v1/chat/completions",
-            content=orjson.dumps(upstream_body), headers=headers,
+            content=jsonio.dumps(upstream_body), headers=headers,
         )
         metrics.ADMISSION.observe(time.perf_counter() - call.arrived)
         call.sent_upstream = True

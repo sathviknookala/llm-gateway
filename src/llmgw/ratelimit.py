@@ -33,12 +33,11 @@ import asyncio
 import math
 from dataclasses import dataclass, field
 
-import orjson
 import redis.asyncio as aioredis
 import structlog
 from redis.exceptions import RedisError
 
-from llmgw import metrics
+from llmgw import jsonio, metrics
 
 log = structlog.get_logger("llmgw.ratelimit")
 
@@ -253,7 +252,7 @@ def parse_provider_limits(raw: str | None) -> dict[str, ModelLimit]:
     """LLMGW_PROVIDER_LIMITS: {"model": {"tpm": n, "rpm": n}, ...}. Unset → none."""
     if not raw:
         return {}
-    table = orjson.loads(raw)
+    table = jsonio.loads(raw)
     return {
         model: ModelLimit(
             tpm=int(v["tpm"]) if v.get("tpm") is not None else None,

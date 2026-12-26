@@ -50,8 +50,8 @@ from pathlib import Path
 
 import asyncpg
 import httpx
-import orjson
 
+from llmgw import jsonio
 from llmgw.ledger.checks import check_ledger
 from llmgw.pricing import DEFAULT_PRICES, cost
 
@@ -100,8 +100,8 @@ class Tally:
 
 def classify(status: int, body: bytes) -> str:
     try:
-        err = orjson.loads(body).get("error", {})
-    except (orjson.JSONDecodeError, AttributeError):
+        err = jsonio.loads(body).get("error", {})
+    except (ValueError, AttributeError):
         return "errored"  # the gateway's own 500 (e.g. Postgres down): hold unknown
     code = err.get("code") if isinstance(err, dict) else None
     if code:
@@ -143,7 +143,7 @@ async def sync_loop(rng: random.Random, client: httpx.AsyncClient, keys: list[st
 def _usage(body: bytes) -> tuple[int, int] | None:
     for line in body.split(b"\n"):
         if line.startswith(b"data: {"):
-            u = orjson.loads(line[6:]).get("usage")
+            u = jsonio.loads(line[6:]).get("usage")
             if u:
                 return u["prompt_tokens"], u["completion_tokens"]
     return None

@@ -54,13 +54,12 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-import orjson
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from llmgw import mock_scenario
+from llmgw import jsonio, mock_scenario
 from llmgw.mock_scenario import Scenario
 
 DEFAULT_TOKENS = 16
@@ -130,13 +129,13 @@ def count_prompt_tokens(messages: list[dict[str, Any]]) -> int:
     total = 3
     for m in messages:
         content = m.get("content") or ""
-        chars = len(content) if isinstance(content, str) else len(orjson.dumps(content))
+        chars = len(content) if isinstance(content, str) else len(jsonio.dumps(content))
         total += 3 + math.ceil(chars / 4)
     return total
 
 
 def _sse(obj: object) -> bytes:
-    return b"data: " + orjson.dumps(obj) + b"\n\n"
+    return b"data: " + jsonio.dumps(obj) + b"\n\n"
 
 
 def create_app(

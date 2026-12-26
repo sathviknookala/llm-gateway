@@ -3,9 +3,8 @@
 import asyncio
 
 import httpx
-import orjson
 
-from llmgw import mock_provider
+from llmgw import jsonio, mock_provider
 
 
 def client(app) -> httpx.AsyncClient:
@@ -18,7 +17,7 @@ def body(tokens: int = 4) -> dict:
 
 
 async def stream(c: httpx.AsyncClient, tokens: int = 4) -> httpx.Response:
-    r = await c.post("/v1/chat/completions", content=orjson.dumps(body(tokens)))
+    r = await c.post("/v1/chat/completions", content=jsonio.dumps(body(tokens)))
     await r.aread()
     return r
 
@@ -69,7 +68,7 @@ async def test_script_steps_per_key_and_repeats_the_last_step():
     app = mock_provider.create_app()
     async with client(app) as c:
         async def send(key):
-            r = await c.post("/v1/chat/completions", content=orjson.dumps(scripted(key)))
+            r = await c.post("/v1/chat/completions", content=jsonio.dumps(scripted(key)))
             await r.aread()
             return r
 
@@ -192,7 +191,7 @@ def fast(**provider) -> mock_scenario.Scenario:
 async def chat_status(c, i: int, **mock) -> int:
     b = {**prompt(i, "a"), "stream": True, "stream_options": {"include_usage": True}}
     b["mock"] = {**b["mock"], **mock}
-    r = await c.post("/v1/chat/completions", content=orjson.dumps(b))
+    r = await c.post("/v1/chat/completions", content=jsonio.dumps(b))
     await r.aread()
     return r.status_code
 
@@ -200,11 +199,11 @@ async def chat_status(c, i: int, **mock) -> int:
 async def test_the_app_streams_the_scenario_length_and_explicit_fields_win():
     app = mock_provider.create_app(scenario=fast())
     async with client(app) as c:
-        r = await c.post("/v1/chat/completions", content=orjson.dumps(
+        r = await c.post("/v1/chat/completions", content=jsonio.dumps(
             {**prompt(1, "a"), "stream": True, "stream_options": {"include_usage": True}}))
         assert r.text.count('"content":"tok') == 3 and '"completion_tokens":3' in r.text
         assert await chat_status(c, 2, status=418) == 418
-        r = await c.post("/v1/chat/completions", content=orjson.dumps(
+        r = await c.post("/v1/chat/completions", content=jsonio.dumps(
             {**prompt(3, "a"), "stream": True, "mock": {"type": "a", "tokens": 5}}))
         assert r.text.count('"content":"tok') == 5  # explicit tokens beat the scenario's 3
 
@@ -227,7 +226,7 @@ async def test_scenario_window_sets_the_limit_window():
     async with client(app) as c:
         assert await chat_status(c, 1) == 200
         b = {**prompt(2, "a"), "stream": True}
-        r = await c.post("/v1/chat/completions", content=orjson.dumps(b))
+        r = await c.post("/v1/chat/completions", content=jsonio.dumps(b))
         assert r.status_code == 429 and r.headers["retry-after"] == "15"
         clock.now += 15  # a 60 s window would still be closed
         assert await chat_status(c, 3) == 200
@@ -270,7 +269,7 @@ async def test_usage_export_bills_streams_by_hour_and_model_but_not_errors():
 
     async def send(**mock):
         payload = {**body(), "mock": {"tokens": 4, **mock}}
-        await c.post("/v1/chat/completions", content=orjson.dumps(payload))
+        await c.post("/v1/chat/completions", content=jsonio.dumps(payload))
 
     async with client(app) as c:
         await send()
