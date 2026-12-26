@@ -157,6 +157,6 @@ Micro-credits. Each phase had its own UTC hour, because the export is an hourly 
 - **OpenAI reported no usage for any of the 78 cut or killed calls.** In B and C the clients had already received 1,001 and 411 chunks, so output had been generated. In D the 8 retries appeared in the same hour's export while the 8 killed attempts did not.
 - **So the books overcharge for dropped streams.** The gateway books a cut stream at an estimate (a pessimistic prompt count plus the chunks it saw), and OpenAI billed nothing. That is 1.9% of this run's cost, but the share depends entirely on how many streams are dropped. The mock bills a cut stream up to the cut, so the fault run's 3.8% above does not carry over to OpenAI.
 - **The reconciler found the difference and corrected it.** Its 5% limit refused B, as designed, since the correction reverses everything booked in that hour; it was posted with the limit lifted for that phase, and a second pass found 0.
-- **Reporting delay:** finished calls appeared in the export within minutes. The cut calls were still absent about 14 hours after they ran; OpenAI's documentation gives no upper bound that we found.
+- **Reporting delay:** finished calls appeared in the export within minutes. The cut and killed calls were still absent at the last check, 27 to 29 hours after they ran; OpenAI's documentation gives no upper bound that we found.
 
 **Not covered:** other models or providers, reasoning or cached tokens, streams cut late in a long reply, volume beyond a few hundred calls, and the invoice itself.
