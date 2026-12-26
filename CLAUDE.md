@@ -33,7 +33,7 @@ Milestones 1 (ledger), 2 (synchronous path against the mock provider), 3 (Redis 
 - `src/llmgw/logs.py` — structlog + stdlib logging to one stream, JSON or console, with bound request/job context
 - `src/llmgw/__main__.py` — CLI modes: gateway, mock-provider, create-key, seed, set-weight, set-webhook, check-ledger, worker, sweeper, reconciler; SIGTERM handling for each
 - `Dockerfile`, `docker-compose.yml` — one image for every mode; the `stack` profile runs the app with Prometheus and Grafana
-- `ops/` — Prometheus scrape config and alert rules, Grafana provisioning and dashboard
+- `ops/` — Prometheus scrape config, alert rules and their promtool tests (`alerts_test.yml`, run in CI), Grafana provisioning and dashboard
 - `deploy/` — single-VM overlay (Caddy for TLS, no public database ports), `deploy.sh`, setup notes
 - `bench/` — k6 load test and its runner, the fault harness (`faults.py`, with `docker-compose.faults.yml` and toxiproxy), the scheduling experiment (`scenarios.py`, `scenarios/*.yaml`, `docker-compose.sched.yml`), the real-provider run (`real_provider.py`, `docker-compose.real.yml`: run against OpenAI on 2026-12-23), stated results in `bench/RESULTS.md`
 - `tests/` — `conftest.py` applies migrations with plain asyncpg (no Flyway) and truncates tables per test (see its CLAUDE.md)
