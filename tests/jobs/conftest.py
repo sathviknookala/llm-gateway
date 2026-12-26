@@ -64,10 +64,6 @@ async def expire_lease(c, job_id):
     await c.execute("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", job_id)
 
 
-async def make_due(c, job_id):
-    await c.execute("UPDATE jobs SET run_after = now() WHERE id = $1", job_id)
-
-
 # --- worker fixtures: the mock provider on a real uvicorn server ---
 
 from contextlib import asynccontextmanager  # noqa: E402

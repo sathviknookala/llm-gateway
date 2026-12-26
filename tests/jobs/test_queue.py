@@ -12,7 +12,7 @@ from llmgw.ledger.checks import check_ledger
 from llmgw.ledger.errors import IdempotencyConflict, InsufficientCredits
 from llmgw.ledger.models import HoldState
 
-from .conftest import AMOUNT, GRANT, NO_BACKOFF, body, complete, enqueue, expire_lease, fail, in_tx, make_due
+from .conftest import AMOUNT, GRANT, NO_BACKOFF, body, complete, enqueue, expire_lease, fail, in_tx
 
 LEASE = dict(worker="w", lease_s=30.0)
 

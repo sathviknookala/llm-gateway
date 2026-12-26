@@ -176,7 +176,7 @@ async def test_at_capacity_is_429(conn, env, mock):
 
 
 async def test_provider_429_releases_and_passes_retry_after(conn, env, mock):
-    status, text, headers = await chat(env.client, body(status=429))
+    status, _, headers = await chat(env.client, body(status=429))
     assert status == 429 and headers["retry-after"] == "1"
     [hold] = await wait_closed(conn)
     assert hold["state"] == "released"

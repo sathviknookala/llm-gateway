@@ -50,8 +50,8 @@ async def test_provider_400_counts_a_release(conn, team, worker):
 
 
 async def test_retryable_releases_only_on_the_last_attempt(conn, team, worker):
-    j, _ = await enqueue(conn, team, request={"model": "mock-small", "messages": [{"role": "user", "content": "x"}],
-                                              "max_tokens": 50, "mock": {"status": 503}}, max_attempts=2)
+    await enqueue(conn, team, request={"model": "mock-small", "messages": [{"role": "user", "content": "x"}],
+                                       "max_tokens": 50, "mock": {"status": 503}}, max_attempts=2)
     release0, retry0 = closes("release"), attempts("retryable")
     assert await worker.run_one() == Outcome.RETRYABLE
     assert closes("release") == release0  # requeued, hold still held

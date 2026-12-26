@@ -30,7 +30,7 @@ Not responsible for: the Flyway check (CI's `migrations` job does that), the loa
 - `jobs/test_sched.py` — fair scheduling against Postgres, leases stepped one by one: weights, bursts vs fifo, huge jobs, idle and straggling teams, corrections while leases are in flight, rr, blocked teams, excluded models, a `gather` of leases (each job once, exact start tags), and the worker's correction and team block.
 - `jobs/test_sweeper_jobs.py` — lease reclaim, deadlines, concurrent reclaims, the hold sweeper skipping job holds, lost → fenced.
 - `jobs/test_worker.py` — the worker end to end against the mock: success, missing usage, 503/cut then success, 429 retry-after, 400, dead letters, lost lease mid-stream, crash before the finish, repeated cancellation, shutdown drain, rate limits, the interactive reserve, a provider 429 that stops leasing that model while other models run, concurrent workers.
-- `jobs/conftest.py` — `team` (granted 100,000), `enqueue` / `fail` / `complete` helpers (each in its own transaction), `expire_lease`, `make_due`, `NO_BACKOFF`, `mock`, `worker`, and `worker_env(...)` for settings or a limiter.
+- `jobs/conftest.py` — `team` (granted 100,000), `enqueue` / `fail` / `complete` helpers (each in its own transaction), `expire_lease`, `NO_BACKOFF`, `mock`, `worker`, and `worker_env(...)` for settings or a limiter.
 - `gateway/test_jobs_api.py` — `POST /v1/jobs` and `GET /v1/jobs/{id}`.
 - `gateway/test_meter.py` — `StreamMeter` counting and result capture.
 - `test_config.py` — settings guards.

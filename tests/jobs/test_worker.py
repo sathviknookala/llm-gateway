@@ -20,7 +20,7 @@ from llmgw.ratelimit import ModelLimit, RateLimiter, RateLimits
 
 from conftest import metric
 
-from .conftest import GRANT, body, enqueue, expire_lease, make_due, worker_env
+from .conftest import GRANT, body, enqueue, expire_lease, worker_env
 
 PRICE = DEFAULT_PRICES["mock-small"]
 PROMPT_EST = 10  # what the enqueue helper records
