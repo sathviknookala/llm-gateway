@@ -265,7 +265,9 @@ Metrics: the gateway serves `GET /metrics`; the worker and sweeper serve them on
 | `llmgw_http_requests_total{route,status}`, `llmgw_refusals_total{code}` | Gateway responses, and refusals before any hold by error code |
 | `llmgw_admission_seconds` | Gateway-added latency before the upstream call: auth, parse, rate limits, hold commit |
 | `llmgw_hold_closes_total{path,op,flagged}`, `llmgw_hold_close_failures_total` | Holds settled or released (sync, job, sweeper), and closes left to the sweeper |
-| `llmgw_job_attempts_total{outcome}`, `llmgw_job_queue_wait_seconds`, `llmgw_lease_lost_total` | Job attempts, time from ready to leased, lost leases |
+| `llmgw_job_attempts_total{outcome}`, `llmgw_job_queue_wait_seconds`, `llmgw_lease_lost_total`, `llmgw_job_finish_failures_total` | Job attempts, time from ready to leased, lost leases, and results that couldn't be recorded |
+| `llmgw_provider_backoffs_total{path,cut}` | Provider 429s fed back to the model's budget, and whether each one cut it |
+| `llmgw_sweep_pass_failures_total` | Sweeper passes that raised |
 | `llmgw_jobs{state}`, `llmgw_job_oldest_ready_seconds`, `llmgw_holds_open{kind}`, `llmgw_hold_oldest_open_seconds{kind}` | Queue depth and backlog age; open holds and the oldest (set by the sweeper from the database) |
 | `llmgw_retry_loss_microcredits`, `llmgw_flagged_postings` | Money booked to retry loss; postings ever settled on an estimate or capped at the hold (never goes down) |
 | `llmgw_webhook_deliveries_total{outcome}`, `llmgw_webhooks_pending`, `llmgw_webhook_oldest_pending_seconds`, `llmgw_webhooks_dead` | Webhook attempts (`delivered`, `retry`, `dead`, `stale`), and the outbox's backlog and dead events |
@@ -273,7 +275,7 @@ Metrics: the gateway serves `GET /metrics`; the worker and sweeper serve them on
 | `llmgw_ledger_violations` | Problems found by `check_ledger`, which the sweeper runs every `LLMGW_LEDGER_CHECK_INTERVAL_S` (300 s) |
 | `llmgw_event_loop_lag_seconds` | How late the event loop wakes up, per process |
 
-Alert rules (`ops/prometheus/alerts.yml`, shown in Prometheus; no notifications are wired up): ledger violations, a sync hold open past its TTL, hold close failures, new dead letters, an old job backlog, reconciliation drift above 1% of the export, event-loop lag p99 over 100 ms, and a scrape target down.
+Alert rules (`ops/prometheus/alerts.yml`, shown in Prometheus; no notifications are wired up): ledger violations, a sync hold open past its TTL, hold close failures, new dead letters, an old job backlog, repeated sweeper failures, job results that couldn't be recorded, webhook events given up on, reconciliation drift above 1% of the export, event-loop lag p99 over 100 ms, and a scrape target down.
 
 | Setting | Default | |
 |---|---|---|

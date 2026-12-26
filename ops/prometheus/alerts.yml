@@ -36,6 +36,26 @@ groups:
         annotations:
           summary: the oldest ready job has waited {{ $value | humanizeDuration }}
 
+      - alert: SweepPassesFailing
+        # A pass every 5 s: one lost connection is retried by the next pass, so alert on a run of failures.
+        expr: increase(llmgw_sweep_pass_failures_total[5m]) > 5
+        labels: {severity: page}
+        annotations:
+          summary: sweeper passes keep failing; overdue holds and expired leases are not being reclaimed
+
+      - alert: JobFinishFailures
+        expr: increase(llmgw_job_finish_failures_total[5m]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: job results could not be recorded; their leases will expire and the jobs run again
+
+      - alert: DeadWebhooks
+        # A gauge, so delta, not increase.
+        expr: delta(llmgw_webhooks_dead[15m]) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: webhook events were given up on in the last 15 minutes
+
       - alert: ReconciliationDrift
         # Last reconciler run, after any corrections it posted. No data until the first run.
         expr: llmgw_reconcile_drift_microcredits > 0.01 * llmgw_reconcile_export_cost_microcredits
