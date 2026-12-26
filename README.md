@@ -225,7 +225,18 @@ Not covered: cached-token discounts (cached tokens are shown, and priced as norm
 
 The same process delivers webhooks as a separate task, so a slow receiver doesn't delay any of this.
 
-Ports: gateway `LLMGW_PORT` (8000), mock `LLMGW_MOCK_PORT` (8100), and the gateway's upstream `LLMGW_UPSTREAM_URL` (`http://127.0.0.1:8100`). Settings are in `src/llmgw/config.py`.
+Ports: gateway `LLMGW_PORT` (8000), mock `LLMGW_MOCK_PORT` (8100), and the gateway's upstream `LLMGW_UPSTREAM_URL` (`http://127.0.0.1:8100`). Settings are in `src/llmgw/config.py`; these are the ones not covered in another section:
+
+| Setting | Default | |
+|---|---|---|
+| `LLMGW_DATABASE_URL` | `postgresql://llmgw:llmgw@localhost:5432/llmgw` | Postgres, for every mode but the mock |
+| `LLMGW_DB_POOL_MIN`, `LLMGW_DB_POOL_MAX` | 1, 10 | connections per process |
+| `LLMGW_HOST`, `LLMGW_MOCK_HOST` | `127.0.0.1` | bind address of the gateway and the mock |
+| `LLMGW_DEFAULT_MAX_TOKENS` | 1024 | output cap sent upstream when the client sets none; the hold covers it |
+| `LLMGW_MAX_INFLIGHT` | 256 | streams in flight per gateway process; past it, 429 |
+| `LLMGW_UPSTREAM_CONNECT_TIMEOUT_S`, `LLMGW_UPSTREAM_TIMEOUT_S` | 5, 600 | connecting, and the whole stream; a stream past its deadline is cut and settled on an estimate. `LLMGW_HOLD_TTL_S` must exceed the second plus `LLMGW_SETTLE_TIMEOUT_S` |
+| `LLMGW_REDIS_TIMEOUT_S` | 0.25 | per Redis call; past it, rate limiting fails open |
+| `LLMGW_SWEEP_BATCH` | 500 | most rows of each kind the sweeper handles in one pass |
 
 ## Running the whole stack
 
